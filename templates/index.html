@@ -39,6 +39,10 @@
         </label>
         <p class="muted small" id="estimate-note">Select a manuscript to get mechanical cost
           estimates for the presets (no model is called).</p>
+        <details id="focus-sections-box" hidden>
+          <summary class="muted">Focus on specific sections (optional — leave all unchecked for a full review)</summary>
+          <div id="focus-sections-list" class="small" style="margin-top:.4rem;"></div>
+        </details>
         <details class="muted small">
           <summary>What each depth does</summary>
           <p><strong>fast</strong>: single-pass claim verification, deterministic checkers
@@ -109,35 +113,65 @@
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
-    // mechanical preset estimates on file select (zero model calls)
+    // mechanical preset estimates + section list on file select (zero model calls)
     const reviewForm = document.querySelector('form[hx-post="/api/reviews"]');
     const paperInput = reviewForm ? reviewForm.querySelector('input[name="paper"]') : null;
-    if (paperInput) {
-      paperInput.addEventListener("change", async () => {
-        if (!paperInput.files.length) return;
-        const fd = new FormData();
-        fd.append("paper", paperInput.files[0]);
-        try {
-          const r = await fetch("/api/estimate", { method: "POST", body: fd });
-          const data = await r.json();
-          if (data.ok) {
-            document.querySelectorAll("[data-est]").forEach((el) => {
-              el.textContent = "$" + (+data.estimates_usd[el.dataset.est]).toFixed(2);
+    const focusBox = document.getElementById("focus-sections-box");
+    const focusList = document.getElementById("focus-sections-list");
+    const runEstimate = async (selectedSections, rebuildList) => {
+      if (!paperInput || !paperInput.files.length) return;
+      const fd = new FormData();
+      fd.append("paper", paperInput.files[0]);
+      (selectedSections || []).forEach((s) => fd.append("focused_sections", s));
+      try {
+        const r = await fetch("/api/estimate", { method: "POST", body: fd });
+        const data = await r.json();
+        if (data.ok) {
+          document.querySelectorAll("[data-est]").forEach((el) => {
+            el.textContent = "$" + (+data.estimates_usd[el.dataset.est]).toFixed(2);
+          });
+          const fast = document.getElementById("est-fast");
+          if (fast) fast.textContent = "$" + (+data.estimates_usd.fast).toFixed(2);
+          const note = document.getElementById("estimate-note");
+          const scope = selectedSections && selectedSections.length
+            ? ` (focused on ${selectedSections.length} section${selectedSections.length > 1 ? "s" : ""})`
+            : "";
+          if (note) note.textContent =
+            "Estimates for this manuscript" + scope + " (mechanical, no model called): fast $" +
+            (+data.estimates_usd.fast).toFixed(2) + " · standard $" +
+            (+data.estimates_usd.standard).toFixed(2) + " · deep $" +
+            (+data.estimates_usd.deep).toFixed(2);
+          if (rebuildList && focusBox && focusList && Array.isArray(data.sections) && data.sections.length > 1) {
+            focusList.innerHTML = "";
+            data.sections.forEach((sec) => {
+              const lbl = document.createElement("label");
+              lbl.style.display = "block";
+              const cb = document.createElement("input");
+              cb.type = "checkbox";
+              cb.name = "focused_sections";
+              cb.value = sec.title;
+              cb.addEventListener("change", () => {
+                const picked = Array.from(
+                  focusList.querySelectorAll('input[name="focused_sections"]:checked')
+                ).map((el) => el.value);
+                runEstimate(picked, false);
+              });
+              lbl.appendChild(cb);
+              lbl.appendChild(
+                document.createTextNode(` ${sec.title} (~$${(+sec.est_cost_usd).toFixed(3)})`)
+              );
+              focusList.appendChild(lbl);
             });
-            const fast = document.getElementById("est-fast");
-            if (fast) fast.textContent = "$" + (+data.estimates_usd.fast).toFixed(2);
-            const note = document.getElementById("estimate-note");
-            if (note) note.textContent =
-              "Estimates for this manuscript (mechanical, no model called): fast $" +
-              (+data.estimates_usd.fast).toFixed(2) + " · standard $" +
-              (+data.estimates_usd.standard).toFixed(2) + " · deep $" +
-              (+data.estimates_usd.deep).toFixed(2);
-          } else {
-            const note = document.getElementById("estimate-note");
-            if (note) note.textContent = "Estimates unavailable: " + (data.error || "").slice(0, 160);
+            focusBox.hidden = false;
           }
-        } catch (e) { /* estimates are optional UX */ }
-      });
+        } else {
+          const note = document.getElementById("estimate-note");
+          if (note) note.textContent = "Estimates unavailable: " + (data.error || "").slice(0, 160);
+        }
+      } catch (e) { /* estimates are optional UX */ }
+    };
+    if (paperInput) {
+      paperInput.addEventListener("change", () => runEstimate([], true));
     }
     // both product forms return {"run_id": ...} — jump straight to the run page
     document.body.addEventListener('htmx:afterRequest', (e) => {

@@ -102,6 +102,7 @@ def provider_for_role(
         max_tokens=role_cfg.max_tokens,
         timeout_s=cfg.llm.request_timeout_s,
         max_retries=cfg.llm.max_retries,
+        reasoning_effort=role_cfg.reasoning_effort,
     )
     if ledger is not None:
         spec.api_key = pcfg.resolved_api_key()

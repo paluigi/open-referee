@@ -17,6 +17,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from open_referee.config import Config, ModelRole
@@ -36,6 +37,7 @@ from open_referee.pipeline.budget import (
     PlanKnobs,
     PricingError,
     ReviewPlan,
+    section_matches,
 )
 from open_referee.pipeline.committee import ReviewIncomplete
 from open_referee.pipeline.state import RunState, Stage, StageEvent, StageStatus
@@ -55,6 +57,7 @@ from open_referee.report.render import render_markdown, render_pdf
 logger = logging.getLogger(__name__)
 
 MAX_MANUSCRIPT_CHARS = 120_000
+FULL_PAPER_CONTEXT_MAX_CHARS = 80_000
 
 
 def _runs_dir() -> Path:
@@ -110,10 +113,13 @@ class RolePool:
                 max_tokens=role_cfg.max_tokens,
                 timeout_s=cfg.llm.request_timeout_s,
                 max_retries=cfg.llm.max_retries,
+                reasoning_effort=role_cfg.reasoning_effort,
             )
         return pool
 
-    async def decide(self, input: str, questions, call_type: str = "dm_other"):
+    async def decide(
+        self, input: str, questions, call_type: str = "dm_other", section: str | None = None
+    ):
         """Typed decision call through the ledger: budget-checked, recorded,
         harness-notified — decision calls are model calls like any other."""
         if self.decider is None or self.decider_spec is None:
@@ -122,7 +128,9 @@ class RolePool:
         await self.ledger.check_budget(self.decider_spec, est_in, 1)
         result = await self.decider.decide(input, questions)
         shim = LLMResponse(text="", usage=result.usage)
-        rec = await self.ledger.record(self.decider_spec, "decision", shim, call_type=call_type)
+        rec = await self.ledger.record(
+            self.decider_spec, "decision", shim, call_type=call_type, section=section
+        )
         if self.harness is not None:
             self.harness.note_record(rec)
         return result
@@ -134,13 +142,18 @@ class RolePool:
         user: str,
         call_type: str = "other",
         max_tokens: int | None = None,
+        section: str | None = None,
+        reasoning_effort: str | None = None,
+        cached_context: str | None = None,
     ) -> dict:
         """JSON-mode completion with parse-repair retry, ledger check, usage record.
 
-        ``max_tokens`` overrides the role's output budget for this call only;
-        when omitted, the per-call-type budget from the plan's output_budget
-        level applies automatically (falling back to the role default for
-        unlisted call types).
+        ``max_tokens`` and ``reasoning_effort`` override the role's defaults for
+        this call only (passed as per-call kwargs, never mutating shared
+        ``provider.spec``, so concurrent calls on the same role are race-free).
+        When ``max_tokens`` is omitted, the per-call-type budget from the plan's
+        output_budget level applies automatically (falling back to the role
+        default for unlisted call types).
 
         Reasoning models can exhaust the output budget thinking before any
         JSON is emitted (empty content). With llm.json_two_phase = "auto"
@@ -149,54 +162,84 @@ class RolePool:
         phase 2 re-emits with llm.json_phase_reasoning_effort — validated by
         the 2026-10-20 cross-provider survey (reasoning_effort low fixed
         every failing family; thinking-disabled did not)."""
-        from open_referee.pipeline.budget import call_max_tokens
+        from open_referee.pipeline.budget import call_max_tokens, call_reasoning_effort
 
+        level = "default"
+        h = getattr(self, "harness", None)
+        if h is not None and h.plan is not None:
+            level = str(getattr(h.plan.knobs, "output_budget", "default"))
         if max_tokens is None:
-            level = "default"
-            h = getattr(self, "harness", None)
-            if h is not None and h.plan is not None:
-                level = str(getattr(h.plan.knobs, "output_budget", "default"))
             max_tokens = call_max_tokens(call_type, level)
         provider = self.providers[role]
         spec = self.specs[role]
         eff_mt = max_tokens if max_tokens is not None else spec.max_tokens
-        override = max_tokens is not None and max_tokens != spec.max_tokens
-        if override:
-            # reuse the live provider (and its HTTP client); restore after
-            provider.spec = spec.model_copy(update={"call_max_tokens": max_tokens})
-        try:
-            return await self._complete_json_inner(
-                provider, spec, role, system, user, call_type, eff_mt
+        if reasoning_effort is not None:
+            eff_effort = reasoning_effort
+        else:
+            eff_effort = call_reasoning_effort(
+                call_type,
+                level,
+                role_effort=spec.reasoning_effort,
+                section_title=section,
             )
-        finally:
-            if override:
-                provider.spec = spec
+        return await self._complete_json_inner(
+            provider,
+            spec,
+            role,
+            system,
+            user,
+            call_type,
+            eff_mt,
+            section=section,
+            reasoning_effort=eff_effort,
+            cached_context=cached_context,
+        )
 
     def _json_two_phase_mode(self) -> str:
         cfg = getattr(self, "cfg", None)
         mode = getattr(getattr(cfg, "llm", None), "json_two_phase", "auto")
         return mode if mode in ("auto", "always", "never") else "auto"
 
+    @staticmethod
+    def _build_messages(
+        system: str, user: str, cached_context: str | None = None
+    ) -> list[ChatMessage]:
+        msgs: list[ChatMessage] = []
+        if cached_context:
+            msgs.append(ChatMessage(role="system", content=cached_context, cache_prefix=True))
+        msgs.append(ChatMessage(role="system", content=system))
+        msgs.append(ChatMessage(role="user", content=user))
+        return msgs
+
     async def _two_phase_json(
-        self, provider, spec, role: ModelRole, system: str, user: str, call_type: str
+        self,
+        provider,
+        spec,
+        role: ModelRole,
+        system: str,
+        user: str,
+        call_type: str,
+        eff_mt: int | None = None,
+        section: str | None = None,
+        reasoning_effort: str | None = None,
+        cached_context: str | None = None,
     ) -> dict | None:
         """Phase 1: free-form reasoning. Phase 2: low-effort JSON emission
         fed with the phase-1 analysis. Returns None when phase 1 also fails
         (caller falls back to the single-call ladder)."""
-        messages = [
-            ChatMessage(role="system", content=system),
-            ChatMessage(role="user", content=user),
-        ]
+        messages = self._build_messages(system, user, cached_context=cached_context)
         p1_budget = max(int(getattr(self.cfg.llm, "json_phase_max_tokens", 16384)), spec.max_tokens)
-        saved = provider.spec
-        try:
-            provider.spec = spec.model_copy(update={"call_max_tokens": p1_budget})
-            resp1 = await provider.complete(messages, json_mode=False)
-            rec1 = await self.ledger.record(spec, role.value, resp1, call_type=call_type)
-            if self.harness is not None:
-                self.harness.note_record(rec1)
-        finally:
-            provider.spec = saved
+        resp1 = await provider.complete(
+            messages,
+            json_mode=False,
+            max_tokens=p1_budget,
+            reasoning_effort=reasoning_effort,
+        )
+        rec1 = await self.ledger.record(
+            spec, role.value, resp1, call_type=call_type, section=section
+        )
+        if self.harness is not None:
+            self.harness.note_record(rec1)
         analysis = (resp1.text or "").strip()
         if not analysis:
             return None
@@ -212,21 +255,30 @@ class RolePool:
             f"Your prior analysis:\n----\n{analysis[-8000:]}\n----\n\n{user}\n\n"
             "Based on the analysis above, output ONLY the required JSON now."
         )
-        try:
-            provider.spec = spec.model_copy(update={"reasoning_effort": emission_effort})
-            resp2 = await provider.complete(
-                [
-                    ChatMessage(role="system", content=emit_system),
-                    ChatMessage(role="user", content=emit_user),
-                ],
-                json_mode=True,
-            )
-            rec2 = await self.ledger.record(spec, role.value, resp2, call_type=call_type)
-            if self.harness is not None:
-                self.harness.note_record(rec2)
-        finally:
-            provider.spec = saved
+        resp2 = await provider.complete(
+            self._build_messages(emit_system, emit_user, cached_context=cached_context),
+            json_mode=True,
+            max_tokens=eff_mt,
+            reasoning_effort=emission_effort,
+        )
+        rec2 = await self.ledger.record(
+            spec, role.value, resp2, call_type=call_type, section=section
+        )
+        if self.harness is not None:
+            self.harness.note_record(rec2)
         return extract_json(resp2.text)
+
+    @staticmethod
+    def _with_date_context(system: str) -> str:
+        """Prepend today's UTC date once so models never flag recent work or
+        current-year dates as anachronistic/future."""
+        if "Current date:" in system:
+            return system
+        today = datetime.now(UTC).date().isoformat()
+        return (
+            f"Current date: {today} (do not flag dates or publications up to "
+            f"this date as future or anachronistic).\n\n{system}"
+        )
 
     async def _complete_json_inner(
         self,
@@ -237,21 +289,29 @@ class RolePool:
         user: str,
         call_type: str,
         eff_mt: int | None = None,
+        section: str | None = None,
+        reasoning_effort: str | None = None,
+        cached_context: str | None = None,
     ) -> dict:
-        est_in = (len(system) + len(user)) // 3
+        system = self._with_date_context(system)
+        est_in = (len(system) + len(user) + len(cached_context or "")) // 3
         # rough output estimate: proportional to input, bounded — avoids
         # pre-charging max_tokens/2 on every call and tripping the cap early
-        est_out = min(spec.max_tokens, max(1_000, est_in // 4))
+        est_out = min(eff_mt or spec.max_tokens, max(1_000, est_in // 4))
         await self.ledger.check_budget(spec, est_in, est_out)
-        messages = [
-            ChatMessage(role="system", content=system),
-            ChatMessage(role="user", content=user),
-        ]
+        messages = self._build_messages(system, user, cached_context=cached_context)
         mode = self._json_two_phase_mode()
         resp = None
         if mode != "always":
-            resp = await provider.complete(messages, json_mode=True)
-            rec = await self.ledger.record(spec, role.value, resp, call_type=call_type)
+            resp = await provider.complete(
+                messages,
+                json_mode=True,
+                max_tokens=eff_mt,
+                reasoning_effort=reasoning_effort,
+            )
+            rec = await self.ledger.record(
+                spec, role.value, resp, call_type=call_type, section=section
+            )
             if self.harness is not None:
                 self.harness.note_record(rec)
             from open_referee.providers.adapters import extract_json
@@ -267,15 +327,17 @@ class RolePool:
             # (survey + live probes: reasoning spiral short-circuits, valid
             # JSON in seconds) before the expensive free-form phase
             emission_effort = str(getattr(self.cfg.llm, "json_phase_reasoning_effort", "low"))
-            saved_spec = provider.spec
-            try:
-                provider.spec = spec.model_copy(update={"reasoning_effort": emission_effort})
-                resp_low = await provider.complete(messages, json_mode=True)
-                rec_low = await self.ledger.record(spec, role.value, resp_low, call_type=call_type)
-                if self.harness is not None:
-                    self.harness.note_record(rec_low)
-            finally:
-                provider.spec = saved_spec
+            resp_low = await provider.complete(
+                messages,
+                json_mode=True,
+                max_tokens=eff_mt,
+                reasoning_effort=emission_effort,
+            )
+            rec_low = await self.ledger.record(
+                spec, role.value, resp_low, call_type=call_type, section=section
+            )
+            if self.harness is not None:
+                self.harness.note_record(rec_low)
             if (resp_low.text or "").strip():
                 from open_referee.providers.adapters import extract_json
 
@@ -285,7 +347,18 @@ class RolePool:
                     pass
         if mode == "always" or (mode == "auto" and empty_content):
             try:
-                out = await self._two_phase_json(provider, spec, role, system, user, call_type)
+                out = await self._two_phase_json(
+                    provider,
+                    spec,
+                    role,
+                    system,
+                    user,
+                    call_type,
+                    eff_mt=eff_mt,
+                    section=section,
+                    reasoning_effort=reasoning_effort,
+                    cached_context=cached_context,
+                )
                 if isinstance(out, dict):
                     return out
             except json.JSONDecodeError:
@@ -304,13 +377,14 @@ class RolePool:
             f"required JSON object, no prose, no code fences."
         )
         resp2 = await provider.complete(
-            [
-                ChatMessage(role="system", content=system),
-                ChatMessage(role="user", content=repair_user),
-            ],
+            self._build_messages(system, repair_user, cached_context=cached_context),
             json_mode=True,
+            max_tokens=eff_mt,
+            reasoning_effort=reasoning_effort,
         )
-        rec2 = await self.ledger.record(spec, role.value, resp2, call_type=call_type)
+        rec2 = await self.ledger.record(
+            spec, role.value, resp2, call_type=call_type, section=section
+        )
         if self.harness is not None:
             self.harness.note_record(rec2)
         try:
@@ -336,12 +410,16 @@ class ReviewPipeline:
         budget_usd: float | None = None,
         journal_profile: str | None = None,
         depth: str | None = None,
+        focused_sections: list[str] | None = None,
     ):
         self.cfg = cfg
         self.run_id = run_id or uuid.uuid4().hex[:12]
         self.requested_budget_usd = budget_usd
         self.journal_profile = (journal_profile or "").strip() or None
         self.requested_depth = (depth or cfg.review.depth).lower().strip()
+        self.focused_sections: list[str] = [
+            s.strip() for s in (focused_sections or []) if isinstance(s, str) and s.strip()
+        ]
         self.state: RunState | None = None
         self._subscribers: list[asyncio.Queue[StageEvent]] = []
         self._pool: RolePool | None = None
@@ -353,6 +431,15 @@ class ReviewPipeline:
                 "\n\n## Target venue profile (free-form, from the user)\n\n"
                 f"{self.journal_profile[:8000]}\n\n"
                 "Review with this venue's aims, scope and standards in mind.\n"
+            )
+        self._focus_block: str = ""
+        if self.focused_sections:
+            self._focus_block = (
+                "\n\n## Focused review scope\n\n"
+                "This is a FOCUSED review covering ONLY the following section(s): "
+                + ", ".join(self.focused_sections)
+                + ". Other sections were intentionally excluded by the user — do NOT "
+                "flag their absence or generate comments for excluded sections.\n"
             )
 
     # ---------------------------------------------------------------- events --
@@ -369,14 +456,20 @@ class ReviewPipeline:
         message: str = "",
         progress: float | None = None,
         data: dict | None = None,
+        section: str | None = None,
     ):
+        payload = dict(data or {})
+        if self._pool is not None and "cost_usd" not in payload:
+            payload["cost_usd"] = round(self._pool.ledger.total_cost(), 4)
+        if section and "section" not in payload:
+            payload["section"] = section
         ev = StageEvent(
             run_id=self.run_id,
             stage=stage,
             status=status,
             message=message,
             progress=progress,
-            data=data or {},
+            data=payload,
         )
         for q in self._subscribers:
             await q.put(ev)
@@ -400,6 +493,17 @@ class ReviewPipeline:
         state.requested_depth = self.requested_depth
         state.budget_usd = self.requested_budget_usd
         state.journal_profile = self.journal_profile
+        if self.focused_sections:
+            state.focused_sections = list(self.focused_sections)
+        elif state.focused_sections:
+            self.focused_sections = list(state.focused_sections)
+            self._focus_block = (
+                "\n\n## Focused review scope\n\n"
+                "This is a FOCUSED review covering ONLY the following section(s): "
+                + ", ".join(self.focused_sections)
+                + ". Other sections were intentionally excluded by the user — do NOT "
+                "flag their absence or generate comments for excluded sections.\n"
+            )
         state.save()
         try:
             pool = await self._ensure_pool()
@@ -407,6 +511,30 @@ class ReviewPipeline:
             await self._emit(Stage.INGEST, StageStatus.RUNNING)
             doc = await asyncio.to_thread(ingest_document, paper_path)
             self._ingested_doc = doc
+            # Optional vision-assisted PDF math transcription for mangled pages
+            pdf_vm_mode = (
+                str(getattr(self.cfg.review, "pdf_vision_math", "auto") or "auto").lower().strip()
+            )
+            if (
+                doc.source_format == "pdf"
+                and ModelRole.VISION in pool.providers
+                and (
+                    pdf_vm_mode == "always"
+                    or (pdf_vm_mode == "auto" and self.requested_depth != "fast")
+                )
+            ):
+                from open_referee.ingestion.pdf_vision import enhance_pdf_math_with_vision
+
+                try:
+                    n_vm = await enhance_pdf_math_with_vision(paper_path, doc, pool)
+                    if n_vm:
+                        await self._emit(
+                            Stage.INGEST,
+                            StageStatus.RUNNING,
+                            f"vision math fallback transcribed equations on {n_vm} PDF page(s)",
+                        )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("vision PDF math fallback failed: %s", e)
             # artifacts: theorem environments + markdown tables (PDF ones come
             # from the reader)
             from open_referee.ingestion import extract_tables, extract_theorems
@@ -448,6 +576,14 @@ class ReviewPipeline:
             claims = await self._stage_or_resume(
                 Stage.CLAIMS, lambda: self._claim_inventory(pool, doc, triage), skip_key="claims"
             )
+            if self.focused_sections and claims:
+                claims = self._filter_claims_for_focus(doc, claims)
+                state.artifacts["claims"] = claims
+                await self._emit(
+                    Stage.CLAIMS,
+                    StageStatus.RUNNING,
+                    f"focused review: {len(claims)} claims in selected sections",
+                )
             # claims milestone: exact claim count is the dominant cost driver.
             # claims are importance-ranked (decision model when available),
             # then the committee commits a frontier path for the run.
@@ -640,7 +776,7 @@ class ReviewPipeline:
             budget_usd=self._effective_budget(),
             auto=self._is_auto(),
         )
-        harness.stats = DocumentStats.from_doc(doc)
+        harness.stats = DocumentStats.from_doc(doc, focused_sections=self.focused_sections or None)
         if pool.decider_spec is not None:
             harness.specs[ModelRole.DECISION] = pool.decider_spec
         pool.harness = harness
@@ -861,6 +997,10 @@ class ReviewPipeline:
                 for a in (plan.adjustments if plan else [])
             ],
             notes="; ".join(notes) or None,
+            section_costs={
+                sec: round(info["cost_usd"], 4)
+                for sec, info in (st.get("by_section") or {}).items()
+            },
         )
 
     async def _dm_triage_classification(self, pool: RolePool, doc: Document) -> dict:
@@ -1095,7 +1235,63 @@ class ReviewPipeline:
                 out = split
         if not out:
             out.append(("Full manuscript", doc.full_text()))
+        focused = getattr(self, "focused_sections", None) or []
+        if focused:
+            filtered = [(t, txt) for t, txt in out if section_matches(t, focused)]
+            if filtered:
+                return filtered
+            logger.warning(
+                "focused_sections %r matched none of %r; falling back to all sections",
+                focused,
+                [t for t, _ in out],
+            )
         return out
+
+    def _section_filter_fn(self):
+        focused = getattr(self, "focused_sections", None) or []
+        if not focused:
+            return None
+        return lambda sec: section_matches(sec, focused)
+
+    def _filter_claims_for_focus(self, doc: Document, claims: list[dict]) -> list[dict]:
+        """Keep claims belonging to focused sections (by claim.section or anchor block)."""
+        kept: list[dict] = []
+        for c in claims:
+            if not isinstance(c, dict):
+                continue
+            sec = str(c.get("section") or "").strip()
+            if sec and section_matches(sec, self.focused_sections):
+                kept.append(c)
+                continue
+            anchor = str(c.get("anchor") or "").strip()
+            if anchor:
+                bid, _ = _resolve_anchor(doc, anchor, anchor)
+                bsec = _section_of_block(doc, bid)
+                if bsec and section_matches(bsec, self.focused_sections):
+                    kept.append(c)
+        return kept
+
+    def full_paper_prefix(self, doc: Document) -> str | None:
+        """Return a byte-identical, cacheable full-manuscript context prefix for
+        focused verification/challenge workers, or None when disabled."""
+        mode = str(getattr(self.cfg.review, "full_paper_context", "auto") or "auto").lower().strip()
+        if mode == "never":
+            return None
+        full_text = doc.full_text()
+        if not full_text:
+            return None
+        if mode == "auto":
+            depth = getattr(self, "requested_depth", None) or self.cfg.review.depth
+            if depth == "fast" or len(full_text) > FULL_PAPER_CONTEXT_MAX_CHARS:
+                return None
+        return (
+            f"## Full manuscript reference (read-only context)\n"
+            f"Title: {doc.title}\n"
+            f"Use this full manuscript ONLY to verify definitions, assumptions, "
+            f"notation, or deferred proofs referenced by your assigned focus item. "
+            f"Do NOT report issues outside your assigned focus item.\n"
+            f"---\n{full_text[:MAX_MANUSCRIPT_CHARS]}\n---"
+        )
 
     def _lenses_for(self, triage: dict) -> list[tuple[str, str]]:
         """Select verifier lenses based on triage: (name, system prompt)."""
@@ -1129,15 +1325,31 @@ class ReviewPipeline:
     ) -> list[dict]:
         from open_referee.pipeline.checkers import run_deterministic_checks
         from open_referee.pipeline.claims import verify_artifacts, verify_claims
+        from open_referee.pipeline.math_check import run_math_check
         from open_referee.pipeline.recompute import run_recompute
 
         knobs = self.plan_knobs()
         candidates: list[dict] = []
 
+        sec_filter = self._section_filter_fn()
+
         # deterministic checkers: cross-references, number consistency, table
         # arithmetic — zero LLM cost, findings stored on the run state
         if not self.state.checker_findings:
             det = run_deterministic_checks(doc)
+            if sec_filter is not None:
+                det = [
+                    f
+                    for f in det
+                    if (f.section and sec_filter(f.section))
+                    or (
+                        not f.section
+                        and f.quote
+                        and sec_filter(
+                            _section_of_block(doc, _resolve_anchor(doc, f.quote, f.quote)[0]) or ""
+                        )
+                    )
+                ]
             self.state.checker_findings = [f.to_dict() for f in det]
             if det:
                 kinds: dict[str, int] = {}
@@ -1153,7 +1365,7 @@ class ReviewPipeline:
             f.get("check") == "recompute" for f in self.state.checker_findings
         ):
             try:
-                rec = await run_recompute(self, pool, doc, self.cfg)
+                rec = await run_recompute(self, pool, doc, self.cfg, section_filter=sec_filter)
             except Exception as e:  # noqa: BLE001 - checker must never kill a run
                 logger.warning("recompute stage failed: %s", e)
                 rec = []
@@ -1163,6 +1375,40 @@ class ReviewPipeline:
                     Stage.VERIFY,
                     StageStatus.RUNNING,
                     f"formula recomputation: {len(rec)} confirmed mismatch(es)",
+                )
+        math_density = str(triage.get("mathematical_density", "")).lower()
+        has_math_content = bool(
+            doc.theorems
+            or any(b.type.value == "equation" for b in doc.blocks)
+            or math_density in ("light", "moderate", "heavy")
+        )
+        if (
+            getattr(knobs, "math_check", True)
+            and has_math_content
+            and "math_checks" not in self.state.artifacts
+        ):
+            try:
+                m_findings, m_records = await run_math_check(
+                    self, pool, doc, self.cfg, section_filter=sec_filter
+                )
+            except Exception as e:  # noqa: BLE001 - checker must never kill a run
+                logger.warning("symbolic math check stage failed: %s", e)
+                m_findings, m_records = [], []
+            self.state.artifacts["math_checks"] = m_records
+            if m_findings:
+                self.state.checker_findings.extend(f.to_dict() for f in m_findings)
+                await self._emit(
+                    Stage.VERIFY,
+                    StageStatus.RUNNING,
+                    f"symbolic math verification: {len(m_findings)} confirmed error(s) "
+                    f"({len(m_records)} checked)",
+                )
+            elif m_records:
+                n_ver = sum(1 for r in m_records if r.get("status") == "verified")
+                await self._emit(
+                    Stage.VERIFY,
+                    StageStatus.RUNNING,
+                    f"symbolic math verification: {n_ver}/{len(m_records)} checks verified",
                 )
 
         # per-claim verification workers (the primary engine)
@@ -1186,14 +1432,32 @@ class ReviewPipeline:
                     section_text=text[:40_000],
                 )
                 try:
+                    from open_referee.pipeline.budget import call_reasoning_effort
+
+                    eff = call_reasoning_effort(
+                        "lens_section",
+                        str(getattr(knobs, "output_budget", "default")),
+                        role_effort=pool.specs[ModelRole.SMALL].reasoning_effort,
+                        section_title=title,
+                        lens=lens_name,
+                    )
                     res = await pool.complete_json(
-                        ModelRole.SMALL, system, user, call_type="lens_section"
+                        ModelRole.SMALL,
+                        system,
+                        user,
+                        call_type="lens_section",
+                        section=title,
+                        reasoning_effort=eff,
+                        cached_context=self.full_paper_prefix(doc),
                     )
                 except LLMError as e:
                     logger.warning("verifier (%s) failed on section %s: %s", lens_name, title, e)
                     return []
                 await self._emit(
-                    Stage.VERIFY, StageStatus.RUNNING, f"verified [{lens_name}]: {title}"
+                    Stage.VERIFY,
+                    StageStatus.RUNNING,
+                    f"verified [{lens_name}]: {title}",
+                    section=title,
                 )
                 return res.get("comments", [])
 
@@ -1211,17 +1475,19 @@ class ReviewPipeline:
                 )
         await self._replan_checkpoint(pool, "verify/lenses")
 
-        # artifact verification: ALL figures and ALL tables vs prose (vision role)
+        # artifact verification: figures and tables vs prose (vision role)
         if ModelRole.VISION in pool.providers and (doc.figures or doc.tables):
             await self._emit(Stage.VERIFY, StageStatus.RUNNING, "artifact verification")
-            art_comments = await verify_artifacts(self, pool, doc, self.cfg)
+            art_comments = await verify_artifacts(
+                self, pool, doc, self.cfg, section_filter=sec_filter
+            )
             candidates.extend(art_comments)
             if art_comments and pool.harness is not None:
                 pool.harness.note_yield("artifact_verify", len(art_comments), 0.5)
         await self._replan_checkpoint(pool, "verify/artifacts")
 
         # whole-paper pass: cross-section coherence (strong model, full text)
-        if not knobs.whole_paper_passes:
+        if not knobs.whole_paper_passes or self.focused_sections:
             return candidates
         try:
             await self._emit(Stage.VERIFY, StageStatus.RUNNING, "whole-paper coherence pass")
@@ -1287,6 +1553,8 @@ class ReviewPipeline:
                         prompts.CHALLENGER_SYSTEM,
                         user,
                         call_type="section_challenger",
+                        section=title,
+                        cached_context=self.full_paper_prefix(doc),
                     )
                 except LLMError as e:
                     logger.warning("challenger failed on %s: %s", title, e)
@@ -1311,6 +1579,9 @@ class ReviewPipeline:
         # whole-paper challenge: validate cross-section candidates (those no
         # section challenger claimed) and hunt missed global weaknesses
         from open_referee.pipeline.claims import defense_round
+
+        if self.focused_sections:
+            return await defense_round(self, pool, doc, validated, self.cfg)
 
         try:
             claimed = {
@@ -1480,7 +1751,8 @@ class ReviewPipeline:
                 bib_summary=json.dumps(bib_summary)[:8000],
                 sota_notes=(pack.field_hint or "")[:1500],
             )
-            + self._venue_block
+            + getattr(self, "_venue_block", "")
+            + getattr(self, "_focus_block", "")
         )
         draft = await pool.complete_json(
             ModelRole.STRONG,
@@ -1527,7 +1799,8 @@ class ReviewPipeline:
                     comments_listing=listing or "(no validated comments)",
                     bib_summary=bib_summary,
                     sota_notes=(pack.field_hint or "")[:1500],
-                    venue_block=self._venue_block,
+                    venue_block=getattr(self, "_venue_block", "")
+                    + getattr(self, "_focus_block", ""),
                 ),
                 call_type="synthesis",
                 max_tokens=call_max_tokens(
@@ -1594,8 +1867,13 @@ class ReviewPipeline:
         return kept
 
     async def _validate(self, pool, doc, draft: dict) -> dict:
+        from open_referee.pipeline.grounding import ground_critiques
+
         gated = await self._dm_validator_gate(pool, doc, list(draft.get("comments", [])))
         draft = dict(draft, comments=gated)
+        grounding_block = await ground_critiques(
+            gated, self.cfg, references_text=doc.references_text
+        )
         user = (
             prompts.VALIDATOR_USER.format(
                 title=doc.title,
@@ -1603,7 +1881,9 @@ class ReviewPipeline:
                 comments_json=json.dumps(draft.get("comments", []), indent=1)[:60_000],
                 overall=draft.get("overall_feedback", "")[:20_000],
             )
-            + self._venue_block
+            + grounding_block
+            + getattr(self, "_venue_block", "")
+            + getattr(self, "_focus_block", "")
         )
         result = await pool.complete_json(
             ModelRole.STRONG, prompts.VALIDATOR_SYSTEM, user, call_type="validate"
@@ -1644,18 +1924,22 @@ class ReviewPipeline:
             if (
                 not quote
                 or not suggestion
-                or kind not in ("typo", "grammar", "phrasing", "terminology")
+                or kind not in ("typo", "grammar", "phrasing", "terminology", "math_typo")
             ):
                 continue
             block_id, _conf = _resolve_anchor(doc, quote, quote)
             if block_id is None:
                 continue  # quote not in the document — likely paraphrased
+            item_sec = _section_of_block(doc, block_id)
+            focused = getattr(self, "focused_sections", None) or []
+            if focused and not section_matches(item_sec or "", focused):
+                continue
             out.append(
                 {
                     "quote": quote[:300],
                     "suggestion": suggestion[:300],
                     "kind": kind,
-                    "section": _section_of_block(doc, block_id),
+                    "section": item_sec,
                 }
             )
             if len(out) >= 40:
@@ -1719,6 +2003,7 @@ class ReviewPipeline:
             },
             validator_notes=final.get("validator_notes"),
             plan_summary=plan_summary,
+            focused_sections=list(getattr(self, "focused_sections", None) or []),
             copyedit_items=[
                 CopyeditItem.model_validate(it)
                 for it in (copyedit_items or [])

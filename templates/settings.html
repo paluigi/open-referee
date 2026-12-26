@@ -40,10 +40,10 @@
 
       <section class="card">
         <h2>Model roles</h2>
-        {% for role in ['strong','small','vision'] %}
+        {% for role in ['strong','small','vision','auditor'] %}
         {% set rcfg = cfg.llm.roles.get(role) %}
         <fieldset>
-          <legend>{{ role }}</legend>
+          <legend>{{ role }}{% if role == 'auditor' %} <span class="muted small">(optional — cross-model verifier for multi-pass reviews)</span>{% endif %}</legend>
           <label>Provider <input name="role_{{ role }}_provider" value="{{ rcfg.provider if rcfg else '' }}"></label>
           <label>Model <input name="role_{{ role }}_model" value="{{ rcfg.model if rcfg else '' }}"></label>
           <button type="button" hx-get="/api/settings/test-llm?role={{ role }}" hx-target="#test-{{ role }}">Test</button>

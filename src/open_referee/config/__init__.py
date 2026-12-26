@@ -177,6 +177,7 @@ class DepthPreset(BaseModel):
     defense_round: bool = True
     max_artifacts: int = 12
     recompute: bool = True
+    math_check: bool = True
     verify_passes: int = 2
     claim_routing: str = "strong"
     output_budget: str = "default"
@@ -189,6 +190,12 @@ class ReviewConfig(BaseModel):
     max_parallel_calls: int = 8
     max_user_literature_docs: int = 10
     depth: str = "standard"  # fast | standard | deep | auto (budget-driven)
+    # Full-paper context prefix for focused workers (leverages prompt caching):
+    # "auto" = enabled for standard/deep/auto on manuscripts <= 80k chars; "always" | "never"
+    full_paper_context: str = "auto"
+    # Vision-assisted PDF math transcription fallback for mangled equation pages:
+    # "auto" = enabled when vision role is configured; "always" | "never"
+    pdf_vision_math: str = "auto"
 
     @property
     def is_auto(self) -> bool:
@@ -203,6 +210,7 @@ class ReviewConfig(BaseModel):
                 defense_round=False,
                 max_artifacts=6,
                 recompute=False,
+                math_check=False,
                 verify_passes=1,
                 claim_routing="base",
                 output_budget="low",
@@ -215,6 +223,7 @@ class ReviewConfig(BaseModel):
                 defense_round=True,
                 max_artifacts=50,
                 recompute=True,
+                math_check=True,
                 verify_passes=3,
                 claim_routing="all_strong",
                 output_budget="high",

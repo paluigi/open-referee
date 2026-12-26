@@ -98,3 +98,124 @@ async def test_complete_json_repair_failure_raises_llmerror(test_config):
             await pool.complete_json(ModelRole.STRONG, "system", "user")
     finally:
         await pool.close()
+
+
+async def test_role_pool_preserves_reasoning_effort(test_config):
+    from open_referee.config import ModelRole
+    from open_referee.pipeline.orchestrator import RolePool
+    from open_referee.providers.factory import provider_for_role
+
+    test_config.llm.roles[ModelRole.STRONG].reasoning_effort = "high"
+    _, f_spec = provider_for_role(test_config, ModelRole.STRONG)
+    assert f_spec.reasoning_effort == "high"
+
+    pool = RolePool.build(test_config, {ModelRole.STRONG})
+    assert pool.specs[ModelRole.STRONG].reasoning_effort == "high"
+    strong = pool.providers[ModelRole.STRONG]
+    strong.queue('{"ok": true}')
+    try:
+        out = await pool.complete_json(
+            ModelRole.STRONG, "s", "u", call_type="whole_paper_verify", max_tokens=8192
+        )
+        assert out == {"ok": True}
+        assert strong.call_opts[-1]["max_tokens"] == 8192
+        assert strong.call_opts[-1]["reasoning_effort"] == "high"
+        # Adaptive thinking scales light calls down while respecting the role's ceiling
+        strong.queue('{"items": []}')
+        await pool.complete_json(ModelRole.STRONG, "s", "u", call_type="copyedit")
+        assert strong.call_opts[-1]["reasoning_effort"] == "low"
+    finally:
+        await pool.close()
+
+
+async def test_adapters_respect_per_call_budgets_reasoning_and_gemini_thoughts():
+    import json
+
+    import httpx
+    import respx
+
+    from open_referee.providers.adapters import (
+        AnthropicProvider,
+        GeminiProvider,
+        OllamaProvider,
+    )
+
+    msg = [ChatMessage(role="user", content="hello")]
+
+    with respx.mock:
+        # 1. Ollama uses per-call max_tokens in options.num_predict
+        ollama_route = respx.post("http://localhost:11434/api/chat").mock(
+            return_value=httpx.Response(
+                200,
+                json={"message": {"content": '{"ok": 1}'}, "prompt_eval_count": 5, "eval_count": 3},
+            )
+        )
+        op = OllamaProvider(
+            spec(provider_type="ollama", base_url="http://localhost:11434", max_tokens=1024)
+        )
+        try:
+            await op.complete(msg, json_mode=True, max_tokens=8192)
+            sent = json.loads(ollama_route.calls.last.request.content)
+            assert sent["options"]["num_predict"] == 8192
+        finally:
+            await op.close()
+
+        # 2. Anthropic: per-call max_tokens, thinking enabled, no '{' prefill, filter thinking
+        anth_route = respx.post("https://api.anthropic.com/v1/messages").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {"type": "thinking", "thinking": "step by step..."},
+                        {"type": "text", "text": '{"ok": 2}'},
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 20},
+                },
+            )
+        )
+        ap = AnthropicProvider(
+            spec(provider_type="anthropic", api_key="k", max_tokens=1024, temperature=0.2)
+        )
+        try:
+            resp = await ap.complete(msg, json_mode=True, max_tokens=12288, reasoning_effort="high")
+            sent = json.loads(anth_route.calls.last.request.content)
+            assert sent["max_tokens"] == 12288
+            assert sent["temperature"] == 1.0
+            assert sent["thinking"] == {"type": "enabled", "budget_tokens": 10240}
+            assert sent["messages"][-1]["role"] == "user"  # no assistant '{' prefill
+            assert resp.text == '{"ok": 2}'
+        finally:
+            await ap.close()
+
+        # 3. Gemini uses per-call maxOutputTokens, sets thinkingConfig, skips thought parts
+        gem_route = respx.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent?key=k"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": "internal reasoning {broken"},
+                                    {"text": '{"ok": 3}'},
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 20},
+                },
+            )
+        )
+        gp = GeminiProvider(spec(provider_type="gemini", api_key="k", max_tokens=1024))
+        try:
+            resp = await gp.complete(
+                msg, json_mode=True, max_tokens=6144, reasoning_effort="medium"
+            )
+            sent = json.loads(gem_route.calls.last.request.content)
+            assert sent["generationConfig"]["maxOutputTokens"] == 6144
+            assert sent["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 4096}
+            assert resp.text == '{"ok": 3}'
+        finally:
+            await gp.close()

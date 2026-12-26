@@ -53,6 +53,7 @@ class PlanSummary(BaseModel):
     planner_calls_used: int = 0
     adjustments: list[str] = Field(default_factory=list)  # human-readable change log
     notes: str | None = None  # e.g. gate stops ("claim verification stopped at 18/40")
+    section_costs: dict[str, float] = Field(default_factory=dict)  # section -> actual USD
 
 
 class CopyeditItem(BaseModel):
@@ -60,7 +61,7 @@ class CopyeditItem(BaseModel):
 
     quote: str  # exact span from the manuscript (mechanically located)
     suggestion: str  # the corrected / reworked phrase
-    kind: str  # typo | grammar | phrasing | terminology
+    kind: str  # typo | grammar | phrasing | terminology | math_typo
     section: str | None = None
 
 
@@ -75,6 +76,7 @@ class ReviewReport(BaseModel):
     model_roles: dict[str, str] = Field(default_factory=dict)  # role -> provider/model
     validator_notes: str | None = None  # notes from the post-meta validation pass
     plan_summary: PlanSummary | None = None  # budget-mode telemetry
+    focused_sections: list[str] = Field(default_factory=list)  # optional focused review scope
     copyedit_items: list[CopyeditItem] = Field(default_factory=list)  # language annex
     attribution: Attribution = Field(default_factory=Attribution)
 

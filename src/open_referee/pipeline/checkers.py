@@ -30,7 +30,12 @@ class CheckFinding:
 
     def to_dict(self) -> dict:
         d = asdict(self)
-        d["provenance"] = "deterministic" if self.check != "recompute" else "recompute"
+        if self.check == "recompute":
+            d["provenance"] = "recompute"
+        elif self.check == "math-symbolic":
+            d["provenance"] = "symbolic-check"
+        else:
+            d["provenance"] = "deterministic"
         return d
 
 

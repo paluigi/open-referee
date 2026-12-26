@@ -15,6 +15,9 @@
   </header>
   <main x-data="{ tab: 'overall' }">
     <h1>{{ state.paper_title or run_id }} <span class="pill pill-{{ state.status }}">{{ state.status }}</span></h1>
+    {% if state.focused_sections %}
+    <p class="muted small">Focused review scope: <strong>{{ state.focused_sections | join(', ') }}</strong></p>
+    {% endif %}
 
     {% if state.status == 'incomplete' %}
     <section class="card">
@@ -125,6 +128,19 @@
       </p>
       {% for adj in report.plan_summary.adjustments %}<p class="muted small">adjustment: {{ adj }}</p>{% endfor %}
       {% if report.plan_summary.notes %}<p class="muted small">{{ report.plan_summary.notes }}</p>{% endif %}
+      {% if report.plan_summary.section_costs %}
+      <details>
+        <summary class="muted small">Spend by section</summary>
+        <table>
+          <thead><tr><th>Section</th><th>Est. spend (USD)</th></tr></thead>
+          <tbody>
+          {% for sec, usd in report.plan_summary.section_costs.items() %}
+            <tr><td>{{ sec }}</td><td>${{ '%.4f'|format(usd) }}</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </details>
+      {% endif %}
       {% endif %}
       {% if report.usage.estimated_cost_usd %}
       <p class="muted">Usage: {{ '%d'|format(report.usage.total_input_tokens) }} in / {{ '%d'|format(report.usage.total_output_tokens) }} out tokens · est. ${{ '%.4f'|format(report.usage.estimated_cost_usd) }}</p>

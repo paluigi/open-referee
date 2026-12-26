@@ -72,6 +72,7 @@ class RunState(BaseModel):
     requested_depth: str | None = None  # per-run depth override (auto/fast/standard/deep)
     budget_usd: float | None = None  # per-run budget override
     journal_profile: str | None = None  # free-form venue profile text
+    focused_sections: list[str] = Field(default_factory=list)  # optional section filter
     plan: dict[str, Any] | None = None  # serialized ReviewPlan (budget tracking)
     ledger_calls: list[dict[str, Any]] = Field(default_factory=list)  # persisted CallRecords
     # deterministic checker output + DOI-resolution ground truth (free stages)
