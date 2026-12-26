@@ -27,11 +27,19 @@ class ScriptedProvider:
         self.script = list(script)
         self.calls: list[dict] = []
 
-    async def complete(self, messages, json_mode=False):
-
+    async def complete(
+        self,
+        messages,
+        *,
+        json_mode: bool = False,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ):
         self.calls.append(
             {
                 "json_mode": json_mode,
+                "max_tokens": max_tokens,
+                "reasoning_effort": reasoning_effort,
                 "spec": self.spec.model_copy(),
                 "n_messages": len(messages),
                 "user_tail": messages[-1].content[-80:],
@@ -83,10 +91,12 @@ async def test_auto_escalates_on_empty_content():
     modes = [c["json_mode"] for c in provider.calls]
     assert modes == [True, True, False, True]  # attempt, low retry, reasoning, emission
     # low retry and phase-2 emission run with the low-effort control
-    assert provider.calls[1]["spec"].reasoning_effort == "low"
-    assert provider.calls[3]["spec"].reasoning_effort == "low"
+    assert provider.calls[1]["reasoning_effort"] == "low"
+    assert provider.calls[3]["reasoning_effort"] == "low"
     # phase 1 reasoning ran with the generous phase budget
-    assert provider.calls[2]["spec"].call_max_tokens == 16384
+    assert provider.calls[2]["max_tokens"] == 16384
+    # shared provider.spec was never mutated
+    assert all(c["spec"] == spec for c in provider.calls)
     # phase 2 prompt carries the analysis
     assert (
         "prior analysis" in provider.calls[2]["user_tail"]
@@ -158,19 +168,56 @@ async def test_phase1_also_empty_falls_back_to_repair():
 
 
 @pytest.mark.asyncio
-async def test_spec_restored_after_two_phase():
-    spec = _spec()
-    provider = ScriptedProvider(
-        spec,
-        [
-            (True, "", 4096),
-            (True, "", 100),
-            (False, "analysis", 500),
-            (True, '{"ok": 5}', 10),
-        ],
+async def test_spec_never_mutated_and_concurrent_calls_isolated():
+    """Concurrent complete_json calls on the same role must not clobber each
+    other's max_tokens or reasoning_effort via shared provider.spec."""
+    import asyncio
+
+    spec = _spec(max_tokens=4096)
+    spec_with_effort = spec.model_copy(update={"reasoning_effort": "high"})
+
+    class BarrierProvider:
+        def __init__(self, sp):
+            self.spec = sp
+            self.seen: list[tuple[str, int | None, str | None]] = []
+
+        async def complete(
+            self,
+            messages,
+            *,
+            json_mode: bool = False,
+            max_tokens: int | None = None,
+            reasoning_effort: str | None = None,
+        ):
+            tag = messages[-1].content
+            # Yield so both coroutines overlap in-flight
+            await asyncio.sleep(0.01)
+            assert self.spec is spec_with_effort
+            assert self.spec.reasoning_effort == "high"
+            assert self.spec.call_max_tokens is None
+            self.seen.append((tag, max_tokens, reasoning_effort))
+            return LLMResponse(
+                text=f'{{"tag": "{tag}"}}', usage=Usage(input_tokens=10, output_tokens=10)
+            )
+
+        async def close(self):
+            pass
+
+    provider = BarrierProvider(spec_with_effort)
+    pool = _pool(provider, spec_with_effort)
+    r1, r2 = await asyncio.gather(
+        pool.complete_json(
+            ModelRole.STRONG, "s", "call-a", max_tokens=2048, reasoning_effort="low"
+        ),
+        pool.complete_json(
+            ModelRole.STRONG, "s", "call-b", max_tokens=12288, reasoning_effort="high"
+        ),
     )
-    pool = _pool(provider, spec)
-    await pool.complete_json(ModelRole.STRONG, "s", "u", call_type="meta")
-    assert provider.spec is spec
-    assert provider.spec.reasoning_effort is None
+    assert r1 == {"tag": "call-a"}
+    assert r2 == {"tag": "call-b"}
+    by_tag = {tag: (mt, eff) for tag, mt, eff in provider.seen}
+    assert by_tag["call-a"] == (2048, "low")
+    assert by_tag["call-b"] == (12288, "high")
+    assert provider.spec is spec_with_effort
+    assert provider.spec.reasoning_effort == "high"
     assert provider.spec.call_max_tokens is None

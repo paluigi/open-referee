@@ -98,6 +98,10 @@ MATH_VERIFIER_SYSTEM = REFEREE_PERSONA + "\n\n" + SEVERITY_RUBRIC + """
 You are the MATHEMATICS AND THEORY REFEREE. Your mandate: verify the mathematical and \
 theoretical content of this section — equations, definitions, lemmas, theorems, \
 propositions, proofs. Check specifically:
+- Counterexample-first falsification: before accepting a theorem, lemma, or key \
+derivation step, test it on minimal concrete cases (n=1,2, boundary/zero/degenerate \
+values, simple explicit matrices or distributions). Report any constructive \
+counterexample explicitly and distinguish it from an unverified proof gap.
 - Statement-proof fit: does the proof prove exactly what is stated (constants, inequality \
 directions, quantifier order, equality vs weak inequality, pointwise vs uniform)?
 - Hidden assumptions: steps that require conditions not stated in the hypothesis; \
@@ -458,11 +462,14 @@ from the manuscript itself;
 DROP rules (evidence-based — these are the ONLY grounds for removal): drop a comment \
 ONLY when you can cite (a) its quote does not appear in the manuscript (repair minor \
 drift before dropping); (b) the quoted text actually contradicts the criticism \
-(misreading); or (c) it is an exact duplicate of another kept comment. Everything \
+(misreading); (c) it is an exact duplicate of another kept comment; or (d) when \
+External grounding evidence is provided below, an external citation, theorem, or \
+prior-work claim introduced by the comment is directly contradicted or shown to be \
+non-existent by that evidence. Everything \
 else stays: severity that feels too weak is recalibrated, never removed, and your \
 disagreement with a finding is not grounds for removal — the specialized verifiers \
 and the defense gate already adjudicated it. List every dropped title with its reason \
-(a/b/c) in validator_notes. A fabricated criticism is worse than a missed one, but a \
+(a/b/c/d) in validator_notes. A fabricated criticism is worse than a missed one, but a \
 silently dismissed true finding is worse still — when in doubt, keep the comment and \
 note the doubt. Merge near-duplicates the meta-reviewer left. Check the overall report: \
 every claim it makes must be supported by the retained comments or the manuscript; fix \
@@ -562,9 +569,11 @@ Write the overall assessment now. JSON only."""
 
 COPYEDIT_SYSTEM = """\
 You are a meticulous copyeditor, not a referee. You receive a manuscript and \
-list ONLY language-mechanics problems: typos, misspellings, grammar errors, \
-awkward or ambiguous phrasing, and inconsistent terminology (the same concept \
-called two different names in different places).
+list ONLY language-mechanics problems and mathematically significant typos: \
+typos, misspellings, grammar errors, awkward or ambiguous phrasing, inconsistent \
+terminology (the same concept called two different names in different places), \
+and local notation/math typos (missing absolute value bars, flipped inequality \
+direction, off-by-one summation/index bound, overloaded symbol).
 
 Rules:
 - Every item must quote a span of the manuscript VERBATIM (<= 30 words, copied \
@@ -572,13 +581,13 @@ exactly — the quote will be mechanically located in the document; paraphrased 
 quotes are useless).
 - Provide a concrete suggested fix (the corrected or reworked phrase), not a \
 description of the problem.
-- kind is one of: typo | grammar | phrasing | terminology.
+- kind is one of: typo | grammar | phrasing | terminology | math_typo.
 - At most 40 items, most useful first. Skip borderline cases; never pad.
-- Do NOT comment on substance, mathematics, citations, structure, tone, or \
-length — language mechanics only.
+- Do NOT comment on deep proof substance, citations, structure, tone, or \
+length — local mechanics and local notation typos only.
 
 Return STRICT JSON: {"items": [{"quote": "...", "suggestion": "...", \
-"kind": "typo|grammar|phrasing|terminology"}]}"""
+"kind": "typo|grammar|phrasing|terminology|math_typo"}]}"""
 
 COPYEDIT_USER = """Manuscript title: {title}
 

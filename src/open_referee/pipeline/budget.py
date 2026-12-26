@@ -146,16 +146,10 @@ class DocumentStats(BaseModel):
         full_chars = len(doc.full_text())
         chars = focused_chars if active_focus else full_chars
         ratio = (focused_chars / max(1, total_sec_chars)) if active_focus else 1.0
-        n_figs = (
-            max(0, round(len(doc.figures) * ratio)) if active_focus else len(doc.figures)
-        )
-        n_tabs = (
-            max(0, round(len(doc.tables) * ratio)) if active_focus else len(doc.tables)
-        )
+        n_figs = max(0, round(len(doc.figures) * ratio)) if active_focus else len(doc.figures)
+        n_tabs = max(0, round(len(doc.tables) * ratio)) if active_focus else len(doc.tables)
         if active_focus:
-            block_sec = {
-                b.id: (b.section_path[0] if b.section_path else "") for b in doc.blocks
-            }
+            block_sec = {b.id: (b.section_path[0] if b.section_path else "") for b in doc.blocks}
             n_thms = sum(
                 1
                 for th in doc.theorems
@@ -272,6 +266,95 @@ OUTPUT_BUDGETS: dict[str, dict[str, int]] = {
 
 def call_max_tokens(call_type: str, level: str) -> int | None:
     return OUTPUT_BUDGETS.get(level, {}).get(call_type)
+
+
+_LIGHT_SECTION_RE = re.compile(
+    r"\b(intro(?:duction)?|conclusion|concluding|related\s+work|background|"
+    r"acknowledg(?:e)?ments?|discussion|abstract|limitations?)\b",
+    re.I,
+)
+_HIGH_CLAIM_TYPES = frozenset({"theorem_proof", "equation", "assumption_use"})
+_LIGHT_CLAIM_TYPES = frozenset({"numerical", "cross_reference"})
+_EFFORT_ORDER = {"low": 0, "medium": 1, "high": 2, "xhigh": 3}
+
+
+def call_reasoning_effort(
+    call_type: str,
+    level: str = "default",
+    *,
+    role_effort: str | None = None,
+    claim_type: str | None = None,
+    importance: str | None = None,
+    section_title: str | None = None,
+    lens: str | None = None,
+) -> str | None:
+    """Adaptive Light / Medium / High thinking allocation per call.
+
+    Only active when the role has ``reasoning_effort`` configured (either
+    ``"auto"`` or a ceiling like ``"medium"`` / ``"high"`` / ``"xhigh"``);
+    when ``role_effort`` is ``None``, returns ``None`` so non-reasoning
+    endpoints never receive an unexpected thinking parameter.
+    """
+    if not role_effort:
+        return None
+    role_key = role_effort.strip().lower()
+    if role_key in ("none", "off", "minimal"):
+        return role_key
+
+    ctype = (claim_type or "").strip().lower()
+    imp = (importance or "").strip().lower()
+    lens_l = (lens or "").strip().lower()
+    is_light_sec = bool(_LIGHT_SECTION_RE.search(section_title or ""))
+
+    if call_type == "claim_verify":
+        if ctype in _HIGH_CLAIM_TYPES or (ctype == "logical" and imp == "central"):
+            target = "high"
+        elif ctype in _LIGHT_CLAIM_TYPES:
+            target = "low"
+        else:
+            target = "medium"
+    elif call_type == "lens_section":
+        if lens_l == "math":
+            target = "high"
+        elif lens_l in ("empirical", "stats"):
+            target = "medium"
+        elif lens_l in ("clarity", "lit"):
+            target = "low"
+        else:
+            target = "low" if is_light_sec else "medium"
+    elif call_type in ("whole_paper_verify", "whole_paper_challenge"):
+        target = "high"
+    elif call_type == "section_challenger":
+        target = "low" if is_light_sec else "medium"
+    elif call_type in (
+        "claim_arbitrate",
+        "meta",
+        "synthesis",
+        "validate",
+        "math_check_verify",
+        "recompute_verify",
+    ):
+        target = "medium"
+    elif call_type in (
+        "copyedit",
+        "surveyor",
+        "defense",
+        "recompute_extract",
+        "math_check_extract",
+        "bibliography",
+    ):
+        target = "low"
+    else:
+        target = "medium"
+
+    if level == "low" and target == "high":
+        target = "medium"
+
+    # Cap at the role's configured ceiling unless role_effort == "auto"
+    if role_key != "auto" and role_key in _EFFORT_ORDER:
+        if _EFFORT_ORDER[target] > _EFFORT_ORDER[role_key]:
+            target = role_key
+    return target
 
 
 class StageEstimate(BaseModel):
@@ -816,9 +899,7 @@ class BudgetHarness:
         all_est = {**control, **stages}
         per_sec_types = {"lens_section", "section_challenger"}
         prop_types = {"claim_verify", "claim_arbitrate", "artifact_verify"}
-        per_sec_pool = sum(
-            all_est[ct].est_cost_usd for ct in per_sec_types if ct in all_est
-        )
+        per_sec_pool = sum(all_est[ct].est_cost_usd for ct in per_sec_types if ct in all_est)
         prop_pool = sum(all_est[ct].est_cost_usd for ct in prop_types if ct in all_est)
         total = sum(e.est_cost_usd for e in all_est.values())
         global_est = max(0.0, total - per_sec_pool - prop_pool)

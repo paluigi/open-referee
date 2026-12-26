@@ -169,7 +169,7 @@ async def test_full_pipeline_e2e(test_config, sample_paper_file, monkeypatch, tm
     # over-provisioned, so FIFO position is not reliable here)
     _orig_small_once = small._complete_once
 
-    async def _copyedit_aware(messages, *, json_mode):
+    async def _copyedit_aware(messages, *, json_mode, **kw):
         if any("meticulous copyeditor" in m.content for m in messages):
             from open_referee.providers.base import LLMResponse, Usage
 
@@ -192,7 +192,7 @@ async def test_full_pipeline_e2e(test_config, sample_paper_file, monkeypatch, tm
                 ),
                 usage=Usage(input_tokens=100, output_tokens=50),
             )
-        return await _orig_small_once(messages, json_mode=json_mode)
+        return await _orig_small_once(messages, json_mode=json_mode, **kw)
 
     small._complete_once = _copyedit_aware
 

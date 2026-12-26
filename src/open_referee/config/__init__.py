@@ -190,6 +190,12 @@ class ReviewConfig(BaseModel):
     max_parallel_calls: int = 8
     max_user_literature_docs: int = 10
     depth: str = "standard"  # fast | standard | deep | auto (budget-driven)
+    # Full-paper context prefix for focused workers (leverages prompt caching):
+    # "auto" = enabled for standard/deep/auto on manuscripts <= 80k chars; "always" | "never"
+    full_paper_context: str = "auto"
+    # Vision-assisted PDF math transcription fallback for mangled equation pages:
+    # "auto" = enabled when vision role is configured; "always" | "never"
+    pdf_vision_math: str = "auto"
 
     @property
     def is_auto(self) -> bool:

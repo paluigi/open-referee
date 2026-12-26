@@ -136,14 +136,21 @@ async def test_complete_json_applies_and_restores_max_tokens():
     from open_referee.providers.base import ModelSpec
     from open_referee.providers.usage import UsageLedger
 
-    seen: list[ModelSpec] = []
+    seen: list[tuple[ModelSpec | None, int | None]] = []
 
     class Recorder:
         def __init__(self, spec):
             self.spec = spec
 
-        async def complete(self, messages, json_mode=False):
-            seen.append(self.spec)
+        async def complete(
+            self,
+            messages,
+            *,
+            json_mode: bool = False,
+            max_tokens: int | None = None,
+            reasoning_effort: str | None = None,
+        ):
+            seen.append((self.spec, max_tokens))
             from open_referee.providers.base import LLMResponse, Usage
 
             return LLMResponse(text='{"ok": true}', usage=Usage(input_tokens=1, output_tokens=1))
@@ -162,13 +169,12 @@ async def test_complete_json_applies_and_restores_max_tokens():
     pool.harness = None
     out = await pool.complete_json(ModelRole.STRONG, "s", "u", call_type="triage", max_tokens=16384)
     assert out == {"ok": True}
-    assert seen[0].call_max_tokens == 16384
-    assert seen[0].max_tokens == 4096
-    # restored after the call
+    assert seen[0][1] == 16384
+    # shared spec is never mutated in place
+    assert seen[0][0] is None
+    assert pool.specs[ModelRole.STRONG].max_tokens == 4096
     assert pool.specs[ModelRole.STRONG].call_max_tokens is None
-    assert pool.providers[ModelRole.STRONG].spec is None or (
-        pool.providers[ModelRole.STRONG].spec.call_max_tokens is None
-    )
+    assert pool.providers[ModelRole.STRONG].spec is None
 
 
 # ------------------------------------------------- reasoning effort plumbing --
@@ -352,4 +358,3 @@ def test_settings_form_saves_auditor_and_preserves_decision():
     assert updated.llm.roles[ModelRole.AUDITOR].model == "gpt-5-mini"
     assert ModelRole.DECISION in updated.llm.roles  # preserved!
     assert updated.llm.roles[ModelRole.DECISION].model == "dm-1"
-

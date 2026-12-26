@@ -40,13 +40,23 @@ class HTTPChatProvider(ChatProvider):
         await self._client.aclose()
 
     async def complete(
-        self, messages: Sequence[ChatMessage], *, json_mode: bool = False
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_mode: bool = False,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         delay = 1.0
         last_err: Exception | None = None
         for attempt in range(self.spec.max_retries + 1):
             try:
-                return await self._complete_once(messages, json_mode=json_mode)
+                return await self._complete_once(
+                    messages,
+                    json_mode=json_mode,
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
+                )
             except (httpx.HTTPError, LLMError) as e:
                 last_err = e
                 if attempt < self.spec.max_retries:
@@ -66,9 +76,36 @@ class HTTPChatProvider(ChatProvider):
         )
 
     async def _complete_once(
-        self, messages: Sequence[ChatMessage], *, json_mode: bool
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_mode: bool,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:  # pragma: no cover - interface
         raise NotImplementedError
+
+
+_THINKING_BUDGETS: dict[str, int] = {
+    "none": 0,
+    "off": 0,
+    "minimal": 0,
+    "low": 1024,
+    "medium": 4096,
+    "high": 10240,
+    "xhigh": 16384,
+}
+
+
+def _effective_max_tokens(spec: ModelSpec, max_tokens: int | None) -> int:
+    return max_tokens or spec.call_max_tokens or spec.max_tokens
+
+
+def _effective_effort(spec: ModelSpec, reasoning_effort: str | None) -> str | None:
+    eff = reasoning_effort if reasoning_effort is not None else spec.reasoning_effort
+    if eff and eff.strip().lower() == "auto":
+        return None
+    return eff
 
 
 def _check_no_images(messages: Sequence[ChatMessage]) -> None:
@@ -76,8 +113,12 @@ def _check_no_images(messages: Sequence[ChatMessage]) -> None:
         raise LLMError("This provider does not support image inputs")
 
 
-def _usage(inp: Any, out: Any) -> Usage:
-    return Usage(input_tokens=int(inp or 0), output_tokens=int(out or 0))
+def _usage(inp: Any, out: Any, cached: Any = 0) -> Usage:
+    return Usage(
+        input_tokens=int(inp or 0),
+        output_tokens=int(out or 0),
+        cached_input_tokens=int(cached or 0),
+    )
 
 
 class OpenAICompatibleProvider(HTTPChatProvider):
@@ -91,7 +132,12 @@ class OpenAICompatibleProvider(HTTPChatProvider):
         self._headers = {"Authorization": f"Bearer {spec.api_key}"} if spec.api_key else {}
 
     async def _complete_once(
-        self, messages: Sequence[ChatMessage], *, json_mode: bool
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_mode: bool,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         def content_of(m: ChatMessage) -> Any:
             if m.images:
@@ -101,14 +147,16 @@ class OpenAICompatibleProvider(HTTPChatProvider):
                 return parts
             return m.content
 
+        eff_max = _effective_max_tokens(self.spec, max_tokens)
+        eff_effort = _effective_effort(self.spec, reasoning_effort)
         payload: dict[str, Any] = {
             "model": self.spec.model,
             "messages": [{"role": m.role, "content": content_of(m)} for m in messages],
             "temperature": self.spec.temperature,
-            "max_tokens": self.spec.call_max_tokens or self.spec.max_tokens,
+            "max_tokens": eff_max,
         }
-        if self.spec.reasoning_effort:
-            payload["reasoning_effort"] = self.spec.reasoning_effort
+        if eff_effort:
+            payload["reasoning_effort"] = eff_effort
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         r = await self._client.post(self._url, json=payload, headers=self._headers)
@@ -117,9 +165,10 @@ class OpenAICompatibleProvider(HTTPChatProvider):
         try:
             text = data["choices"][0]["message"]["content"] or ""
             usage = data.get("usage", {})
+            cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
             return LLMResponse(
                 text=text,
-                usage=_usage(usage.get("prompt_tokens"), usage.get("completion_tokens")),
+                usage=_usage(usage.get("prompt_tokens"), usage.get("completion_tokens"), cached),
                 raw=data,
             )
         except (KeyError, IndexError, TypeError) as e:
@@ -137,8 +186,14 @@ class OllamaProvider(HTTPChatProvider):
         self._url = spec.base_url.rstrip("/") + "/api/chat"
 
     async def _complete_once(
-        self, messages: Sequence[ChatMessage], *, json_mode: bool
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_mode: bool,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
+        eff_max = _effective_max_tokens(self.spec, max_tokens)
         payload: dict[str, Any] = {
             "model": self.spec.model,
             "messages": [
@@ -151,7 +206,7 @@ class OllamaProvider(HTTPChatProvider):
             ],
             "stream": False,
             "format": "json" if json_mode else None,
-            "options": {"temperature": self.spec.temperature, "num_predict": self.spec.max_tokens},
+            "options": {"temperature": self.spec.temperature, "num_predict": eff_max},
         }
         payload = {k: v for k, v in payload.items() if v is not None}
         r = await self._client.post(self._url, json=payload)
@@ -168,9 +223,27 @@ class AnthropicProvider(HTTPChatProvider):
     URL = "https://api.anthropic.com/v1/messages"
 
     async def _complete_once(
-        self, messages: Sequence[ChatMessage], *, json_mode: bool
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_mode: bool,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
-        system = "\n\n".join(m.content for m in messages if m.role == "system")
+        sys_msgs = [m for m in messages if m.role == "system"]
+        has_cache_prefix = any(m.cache_prefix for m in sys_msgs)
+        system: str | list[dict[str, Any]] = (
+            [
+                {
+                    "type": "text",
+                    "text": m.content,
+                    **({"cache_control": {"type": "ephemeral"}} if m.cache_prefix else {}),
+                }
+                for m in sys_msgs
+            ]
+            if has_cache_prefix
+            else "\n\n".join(m.content for m in sys_msgs)
+        )
         turns: list[dict[str, Any]] = []
         for m in messages:
             if m.role == "system":
@@ -189,16 +262,27 @@ class AnthropicProvider(HTTPChatProvider):
                 turns.append({"role": m.role, "content": blocks})
             else:
                 turns.append({"role": m.role, "content": m.content})
+        eff_max = _effective_max_tokens(self.spec, max_tokens)
+        eff_effort = _effective_effort(self.spec, reasoning_effort)
+        thinking_budget = 0
+        if eff_effort:
+            target = _THINKING_BUDGETS.get(eff_effort.lower(), 0)
+            if target >= 1024 and eff_max > 1024:
+                thinking_budget = min(target, eff_max - 1024)
         payload: dict[str, Any] = {
             "model": self.spec.model,
-            "max_tokens": self.spec.max_tokens,
-            "temperature": self.spec.temperature,
+            "max_tokens": eff_max,
+            "temperature": 1.0 if thinking_budget >= 1024 else self.spec.temperature,
             "messages": turns,
         }
+        if thinking_budget >= 1024:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
         if system:
             payload["system"] = system
-        if json_mode:
-            # Anthropic has no json mode; instruct + prefill assistant brace.
+        prefill = json_mode and thinking_budget < 1024
+        if prefill:
+            # Anthropic has no json mode; instruct + prefill assistant brace
+            # (disallowed when extended thinking is enabled).
             payload["messages"] = turns + [{"role": "assistant", "content": "{"}]
         headers = {
             "x-api-key": self.spec.api_key or "",
@@ -208,13 +292,19 @@ class AnthropicProvider(HTTPChatProvider):
         r = await self._client.post(self.URL, json=payload, headers=headers)
         r.raise_for_status()
         data = r.json()
-        text = "".join(b.get("text", "") for b in data.get("content", []))
-        if json_mode and text and not text.lstrip().startswith("{"):
+        text = "".join(
+            b.get("text", "") for b in data.get("content", []) if b.get("type", "text") == "text"
+        )
+        if prefill and text and not text.lstrip().startswith("{"):
             text = "{" + text
         usage = data.get("usage", {})
         return LLMResponse(
             text=text,
-            usage=_usage(usage.get("input_tokens"), usage.get("output_tokens")),
+            usage=_usage(
+                usage.get("input_tokens"),
+                usage.get("output_tokens"),
+                usage.get("cache_read_input_tokens"),
+            ),
             raw=data,
         )
 
@@ -227,7 +317,12 @@ class GeminiProvider(HTTPChatProvider):
         )
 
     async def _complete_once(
-        self, messages: Sequence[ChatMessage], *, json_mode: bool
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_mode: bool,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         contents: list[dict[str, Any]] = []
         system_parts: list[str] = []
@@ -241,12 +336,17 @@ class GeminiProvider(HTTPChatProvider):
                 parts.append({"inline_data": {"mime_type": header, "data": b64}})
             parts.append({"text": m.content})
             contents.append({"role": "model" if m.role == "assistant" else "user", "parts": parts})
+        eff_max = _effective_max_tokens(self.spec, max_tokens)
+        eff_effort = _effective_effort(self.spec, reasoning_effort)
+        gen_cfg: dict[str, Any] = {
+            "temperature": self.spec.temperature,
+            "maxOutputTokens": eff_max,
+        }
+        if eff_effort and eff_effort.lower() in _THINKING_BUDGETS:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": _THINKING_BUDGETS[eff_effort.lower()]}
         payload: dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": self.spec.temperature,
-                "maxOutputTokens": self.spec.max_tokens,
-            },
+            "generationConfig": gen_cfg,
         }
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
@@ -257,13 +357,17 @@ class GeminiProvider(HTTPChatProvider):
         data = r.json()
         try:
             cand = data["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in cand)
+            text = "".join(p.get("text", "") for p in cand if not p.get("thought"))
         except (KeyError, IndexError, TypeError) as e:
             raise LLMError(f"Malformed Gemini response: {e}") from e
         usage = data.get("usageMetadata", {})
         return LLMResponse(
             text=text,
-            usage=_usage(usage.get("promptTokenCount"), usage.get("candidatesTokenCount")),
+            usage=_usage(
+                usage.get("promptTokenCount"),
+                usage.get("candidatesTokenCount"),
+                usage.get("cachedContentTokenCount"),
+            ),
             raw=data,
         )
 
@@ -275,14 +379,27 @@ class FakeProvider(HTTPChatProvider):
         super().__init__(spec)
         self.responses = list(responses or [])
         self.calls: list[list[ChatMessage]] = []
+        self.call_opts: list[dict[str, Any]] = []
 
     def queue(self, *texts: str) -> None:
         self.responses.extend(texts)
 
     async def _complete_once(
-        self, messages: Sequence[ChatMessage], *, json_mode: bool
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        json_mode: bool,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         self.calls.append(list(messages))
+        self.call_opts.append(
+            {
+                "json_mode": json_mode,
+                "max_tokens": max_tokens,
+                "reasoning_effort": reasoning_effort,
+            }
+        )
         if not self.responses:
             raise LLMError("FakeProvider queue empty")
         text = self.responses.pop(0)

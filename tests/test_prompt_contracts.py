@@ -63,3 +63,49 @@ def test_validator_prompt_has_evidence_based_drop_contract():
     # severity taste must never remove; drops must be accountable
     assert "recalibrated, never removed" in sys
     assert "List every dropped title" in sys
+
+
+def test_math_prompts_mandate_counterexample_first_and_copyedit_includes_math_typo():
+    for ctype in ("theorem_proof", "equation", "assumption_use", "logical"):
+        assert "counterexample" in prompts_claims.TYPE_SPECIFIC[ctype].lower()
+    assert "counterexample" in prompts.MATH_VERIFIER_SYSTEM.lower()
+    assert "math_typo" in prompts.COPYEDIT_SYSTEM
+
+
+def test_adaptive_reasoning_effort_tiers():
+    from open_referee.pipeline.budget import call_reasoning_effort
+
+    # Disabled when role has no reasoning_effort configured
+    assert call_reasoning_effort("claim_verify", claim_type="theorem_proof") is None
+
+    # Auto mode assigns Light / Medium / High dynamically
+    assert (
+        call_reasoning_effort("claim_verify", role_effort="auto", claim_type="theorem_proof")
+        == "high"
+    )
+    assert (
+        call_reasoning_effort("claim_verify", role_effort="auto", claim_type="numerical") == "low"
+    )
+    assert call_reasoning_effort("lens_section", role_effort="auto", lens="math") == "high"
+    assert call_reasoning_effort("lens_section", role_effort="auto", lens="empirical") == "medium"
+    assert (
+        call_reasoning_effort(
+            "lens_section", role_effort="auto", lens="prose", section_title="1. Introduction"
+        )
+        == "low"
+    )
+    assert call_reasoning_effort("copyedit", role_effort="auto") == "low"
+
+    # Low output_budget level caps high down to medium
+    assert (
+        call_reasoning_effort(
+            "claim_verify", level="low", role_effort="auto", claim_type="theorem_proof"
+        )
+        == "medium"
+    )
+
+    # Configured role ceiling caps target effort
+    assert (
+        call_reasoning_effort("claim_verify", role_effort="medium", claim_type="theorem_proof")
+        == "medium"
+    )

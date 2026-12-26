@@ -12,11 +12,13 @@ class ChatMessage(BaseModel):
     role: str  # "system" | "user" | "assistant"
     content: str
     images: list[str] = Field(default_factory=list)  # data URLs / base64, vision role
+    cache_prefix: bool = False  # mark shared prefix for provider prompt caching
 
 
 class Usage(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_input_tokens: int = 0
 
 
 class LLMResponse(BaseModel):
@@ -56,6 +58,8 @@ class ChatProvider(Protocol):
         messages: Sequence[ChatMessage],
         *,
         json_mode: bool = False,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse: ...
 
     async def close(self) -> None: ...

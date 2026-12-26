@@ -24,6 +24,17 @@ _THEOREM_RE = re.compile(
     re.I,
 )
 _PROOF_RE = re.compile(r"^(Proof|Proof\.|Proof:|Demonstration)\b", re.I)
+_DEFERRED_PROOF_RE = re.compile(
+    r"^(?:#{1,6}\s+)?(?:Proof|Demonstration)\s+of\s+"
+    r"(Theorem|Lemma|Proposition|Corollary|Claim)\s*"
+    r"([0-9]+(?:\.[0-9]+)*|[A-Z](?:\.[0-9]+)?)\b",
+    re.I,
+)
+_XREF_ENV_RE = re.compile(
+    r"\b(Theorem|Lemma|Proposition|Corollary|Definition|Assumption|Claim)\s*"
+    r"([0-9]+(?:\.[0-9]+)*|[A-Z](?:\.[0-9]+)?)\b",
+    re.I,
+)
 _QED_RE = re.compile(r"(□|\$\\blacksquare\$|Q\.?E\.?D\.?\s*$)", re.I)
 _DEF_RE = re.compile(
     r"^([A-Za-z][A-Za-z\- ]{0,40}?)\s+(?:is|are|denotes?|is defined as|shall be)\b"
@@ -80,7 +91,80 @@ def extract_theorems(doc: Document) -> list[TheoremEnvironment]:
             out.append(env)
         else:
             i += 1
+    _link_deferred_proofs(blocks, out)
     return out
+
+
+def _canon_label(kind: str, num: str) -> str:
+    return f"{kind.strip().lower()} {num.strip().lower()}"
+
+
+def _link_deferred_proofs(blocks: list[Block], envs: list[TheoremEnvironment]) -> None:
+    """Second pass: pair deferred proofs (e.g. 'Proof of Theorem 1' in an
+    appendix) with their matching TheoremEnvironment when proof is missing."""
+    by_label: dict[str, TheoremEnvironment] = {}
+    for env in envs:
+        if env.label:
+            by_label[re.sub(r"\s+", " ", env.label.strip()).lower()] = env
+    if not by_label:
+        return
+
+    i = 0
+    while i < len(blocks):
+        t0 = blocks[i].text.strip()
+        m = _DEFERRED_PROOF_RE.match(t0)
+        if not m:
+            i += 1
+            continue
+        key = _canon_label(m.group(1), m.group(2))
+        target = by_label.get(key)
+        parts = [t0]
+        k = i + 1
+        while k < len(blocks):
+            tk = blocks[k].text.strip()
+            if (
+                _THEOREM_RE.match(tk)
+                or _DEFERRED_PROOF_RE.match(tk)
+                or blocks[k].type is BlockType.HEADING
+            ):
+                break
+            parts.append(tk)
+            k += 1
+            if _QED_RE.search(tk):
+                break
+        if target is not None and not target.proof and len(parts) >= 1:
+            target.proof = "\n\n".join(parts)
+            target.proof_block_id = blocks[i].id
+        i = k
+
+
+def resolve_cross_referenced_envs(
+    doc: Document, text: str, *, exclude_label: str | None = None, max_chars: int = 3000
+) -> str:
+    """Return statements (and linked proofs) of Theorem/Lemma/Definition/
+    Assumption environments explicitly referenced in ``text``."""
+    if not doc.theorems or not text:
+        return ""
+    by_label: dict[str, TheoremEnvironment] = {}
+    for env in doc.theorems:
+        if env.label:
+            by_label[re.sub(r"\s+", " ", env.label.strip()).lower()] = env
+    excl = re.sub(r"\s+", " ", exclude_label.strip()).lower() if exclude_label else None
+    parts: list[str] = []
+    seen: set[str] = set()
+    for m in _XREF_ENV_RE.finditer(text):
+        key = _canon_label(m.group(1), m.group(2))
+        if key == excl or key in seen:
+            continue
+        env = by_label.get(key)
+        if env is None:
+            continue
+        seen.add(key)
+        entry = f"[{env.label}] {env.statement[:800]}"
+        if env.proof:
+            entry += f"\n[Linked proof of {env.label}] {env.proof[:1200]}"
+        parts.append(entry)
+    return "\n\n".join(parts)[:max_chars]
 
 
 def extract_tables(doc: Document) -> list[TableArtifact]:

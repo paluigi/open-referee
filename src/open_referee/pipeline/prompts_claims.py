@@ -105,6 +105,12 @@ def claim_verify_system(claim_type: str) -> str:
 
 TYPE_SPECIFIC = {
     "theorem_proof": """Verify:
+- Attempt falsification by minimal counterexample FIRST: before accepting the \
+statement or a non-trivial proof step, test it on small concrete instances \
+(dimension n=1 or n=2, zero/boundary/degenerate values, simple explicit \
+matrices, graphs, or distributions). If you construct a concrete counterexample, \
+present it explicitly (this is a high-severity invalidating flaw, distinct from \
+an unverified proof gap).
 - Does the proof prove exactly the stated result (constants, inequality \
 directions, quantifier order, equality vs weak inequality)?
 - Any hidden assumption in a step; "WLOG" that loses generality; missing \
@@ -114,6 +120,9 @@ cases (signs, boundaries, degenerate configurations, existence vs uniqueness)?
 or cannot be verified.
 - Circularity (result or citation to itself inside the proof)?""",
     "equation": """Re-derive the equation step by step from the given context:
+- Test with simple concrete numerical values (e.g. 0, 1, 2, boundary cases) to \
+catch sign flips, missing factors, or broken inequalities via a concrete \
+counterexample before accepting the derivation.
 - Does the left side actually equal / bound the right side under the stated \
 assumptions?
 - Check constants, exponents, signs, subscripts, summation ranges, norm \
@@ -161,11 +170,16 @@ with that number or name)?
 - Does the referenced content actually contain/establish what the referencing \
 passage claims ("as shown in Table 2" — does Table 2 show that)?""",
     "assumption_use": """Check the step against the assumption:
+- Try to construct a concrete object satisfying the stated assumption that \
+breaks the invoked step (counterexample-first).
 - Does the step require conditions stronger than the assumption provides?
 - Are the assumption's regularity conditions (boundedness, independence, \
 smoothness, sample restrictions) respected where invoked?""",
     "logical": """Check whether the conclusion follows from the premises in \
 the claim's components:
+- Attempt to construct a minimal concrete counterexample where the premises \
+hold but the claimed conclusion fails; state clearly whether you found a \
+counterexample vs. an unstated premise / gap.
 - Is there a gap (implicit premise not stated)? A non-sequitur? A stronger \
 conclusion than the premises license?""",
 }

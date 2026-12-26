@@ -61,7 +61,7 @@ class CopyeditItem(BaseModel):
 
     quote: str  # exact span from the manuscript (mechanically located)
     suggestion: str  # the corrected / reworked phrase
-    kind: str  # typo | grammar | phrasing | terminology
+    kind: str  # typo | grammar | phrasing | terminology | math_typo
     section: str | None = None
 
 

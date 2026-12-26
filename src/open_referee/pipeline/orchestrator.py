@@ -17,6 +17,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from open_referee.config import Config, ModelRole
@@ -56,6 +57,7 @@ from open_referee.report.render import render_markdown, render_pdf
 logger = logging.getLogger(__name__)
 
 MAX_MANUSCRIPT_CHARS = 120_000
+FULL_PAPER_CONTEXT_MAX_CHARS = 80_000
 
 
 def _runs_dir() -> Path:
@@ -111,6 +113,7 @@ class RolePool:
                 max_tokens=role_cfg.max_tokens,
                 timeout_s=cfg.llm.request_timeout_s,
                 max_retries=cfg.llm.max_retries,
+                reasoning_effort=role_cfg.reasoning_effort,
             )
         return pool
 
@@ -140,13 +143,17 @@ class RolePool:
         call_type: str = "other",
         max_tokens: int | None = None,
         section: str | None = None,
+        reasoning_effort: str | None = None,
+        cached_context: str | None = None,
     ) -> dict:
         """JSON-mode completion with parse-repair retry, ledger check, usage record.
 
-        ``max_tokens`` overrides the role's output budget for this call only;
-        when omitted, the per-call-type budget from the plan's output_budget
-        level applies automatically (falling back to the role default for
-        unlisted call types).
+        ``max_tokens`` and ``reasoning_effort`` override the role's defaults for
+        this call only (passed as per-call kwargs, never mutating shared
+        ``provider.spec``, so concurrent calls on the same role are race-free).
+        When ``max_tokens`` is omitted, the per-call-type budget from the plan's
+        output_budget level applies automatically (falling back to the role
+        default for unlisted call types).
 
         Reasoning models can exhaust the output budget thinking before any
         JSON is emitted (empty content). With llm.json_two_phase = "auto"
@@ -155,33 +162,54 @@ class RolePool:
         phase 2 re-emits with llm.json_phase_reasoning_effort — validated by
         the 2026-10-20 cross-provider survey (reasoning_effort low fixed
         every failing family; thinking-disabled did not)."""
-        from open_referee.pipeline.budget import call_max_tokens
+        from open_referee.pipeline.budget import call_max_tokens, call_reasoning_effort
 
+        level = "default"
+        h = getattr(self, "harness", None)
+        if h is not None and h.plan is not None:
+            level = str(getattr(h.plan.knobs, "output_budget", "default"))
         if max_tokens is None:
-            level = "default"
-            h = getattr(self, "harness", None)
-            if h is not None and h.plan is not None:
-                level = str(getattr(h.plan.knobs, "output_budget", "default"))
             max_tokens = call_max_tokens(call_type, level)
         provider = self.providers[role]
         spec = self.specs[role]
         eff_mt = max_tokens if max_tokens is not None else spec.max_tokens
-        override = max_tokens is not None and max_tokens != spec.max_tokens
-        if override:
-            # reuse the live provider (and its HTTP client); restore after
-            provider.spec = spec.model_copy(update={"call_max_tokens": max_tokens})
-        try:
-            return await self._complete_json_inner(
-                provider, spec, role, system, user, call_type, eff_mt, section=section
+        if reasoning_effort is not None:
+            eff_effort = reasoning_effort
+        else:
+            eff_effort = call_reasoning_effort(
+                call_type,
+                level,
+                role_effort=spec.reasoning_effort,
+                section_title=section,
             )
-        finally:
-            if override:
-                provider.spec = spec
+        return await self._complete_json_inner(
+            provider,
+            spec,
+            role,
+            system,
+            user,
+            call_type,
+            eff_mt,
+            section=section,
+            reasoning_effort=eff_effort,
+            cached_context=cached_context,
+        )
 
     def _json_two_phase_mode(self) -> str:
         cfg = getattr(self, "cfg", None)
         mode = getattr(getattr(cfg, "llm", None), "json_two_phase", "auto")
         return mode if mode in ("auto", "always", "never") else "auto"
+
+    @staticmethod
+    def _build_messages(
+        system: str, user: str, cached_context: str | None = None
+    ) -> list[ChatMessage]:
+        msgs: list[ChatMessage] = []
+        if cached_context:
+            msgs.append(ChatMessage(role="system", content=cached_context, cache_prefix=True))
+        msgs.append(ChatMessage(role="system", content=system))
+        msgs.append(ChatMessage(role="user", content=user))
+        return msgs
 
     async def _two_phase_json(
         self,
@@ -191,27 +219,27 @@ class RolePool:
         system: str,
         user: str,
         call_type: str,
+        eff_mt: int | None = None,
         section: str | None = None,
+        reasoning_effort: str | None = None,
+        cached_context: str | None = None,
     ) -> dict | None:
         """Phase 1: free-form reasoning. Phase 2: low-effort JSON emission
         fed with the phase-1 analysis. Returns None when phase 1 also fails
         (caller falls back to the single-call ladder)."""
-        messages = [
-            ChatMessage(role="system", content=system),
-            ChatMessage(role="user", content=user),
-        ]
+        messages = self._build_messages(system, user, cached_context=cached_context)
         p1_budget = max(int(getattr(self.cfg.llm, "json_phase_max_tokens", 16384)), spec.max_tokens)
-        saved = provider.spec
-        try:
-            provider.spec = spec.model_copy(update={"call_max_tokens": p1_budget})
-            resp1 = await provider.complete(messages, json_mode=False)
-            rec1 = await self.ledger.record(
-                spec, role.value, resp1, call_type=call_type, section=section
-            )
-            if self.harness is not None:
-                self.harness.note_record(rec1)
-        finally:
-            provider.spec = saved
+        resp1 = await provider.complete(
+            messages,
+            json_mode=False,
+            max_tokens=p1_budget,
+            reasoning_effort=reasoning_effort,
+        )
+        rec1 = await self.ledger.record(
+            spec, role.value, resp1, call_type=call_type, section=section
+        )
+        if self.harness is not None:
+            self.harness.note_record(rec1)
         analysis = (resp1.text or "").strip()
         if not analysis:
             return None
@@ -227,23 +255,30 @@ class RolePool:
             f"Your prior analysis:\n----\n{analysis[-8000:]}\n----\n\n{user}\n\n"
             "Based on the analysis above, output ONLY the required JSON now."
         )
-        try:
-            provider.spec = spec.model_copy(update={"reasoning_effort": emission_effort})
-            resp2 = await provider.complete(
-                [
-                    ChatMessage(role="system", content=emit_system),
-                    ChatMessage(role="user", content=emit_user),
-                ],
-                json_mode=True,
-            )
-            rec2 = await self.ledger.record(
-                spec, role.value, resp2, call_type=call_type, section=section
-            )
-            if self.harness is not None:
-                self.harness.note_record(rec2)
-        finally:
-            provider.spec = saved
+        resp2 = await provider.complete(
+            self._build_messages(emit_system, emit_user, cached_context=cached_context),
+            json_mode=True,
+            max_tokens=eff_mt,
+            reasoning_effort=emission_effort,
+        )
+        rec2 = await self.ledger.record(
+            spec, role.value, resp2, call_type=call_type, section=section
+        )
+        if self.harness is not None:
+            self.harness.note_record(rec2)
         return extract_json(resp2.text)
+
+    @staticmethod
+    def _with_date_context(system: str) -> str:
+        """Prepend today's UTC date once so models never flag recent work or
+        current-year dates as anachronistic/future."""
+        if "Current date:" in system:
+            return system
+        today = datetime.now(UTC).date().isoformat()
+        return (
+            f"Current date: {today} (do not flag dates or publications up to "
+            f"this date as future or anachronistic).\n\n{system}"
+        )
 
     async def _complete_json_inner(
         self,
@@ -255,20 +290,25 @@ class RolePool:
         call_type: str,
         eff_mt: int | None = None,
         section: str | None = None,
+        reasoning_effort: str | None = None,
+        cached_context: str | None = None,
     ) -> dict:
-        est_in = (len(system) + len(user)) // 3
+        system = self._with_date_context(system)
+        est_in = (len(system) + len(user) + len(cached_context or "")) // 3
         # rough output estimate: proportional to input, bounded — avoids
         # pre-charging max_tokens/2 on every call and tripping the cap early
-        est_out = min(spec.max_tokens, max(1_000, est_in // 4))
+        est_out = min(eff_mt or spec.max_tokens, max(1_000, est_in // 4))
         await self.ledger.check_budget(spec, est_in, est_out)
-        messages = [
-            ChatMessage(role="system", content=system),
-            ChatMessage(role="user", content=user),
-        ]
+        messages = self._build_messages(system, user, cached_context=cached_context)
         mode = self._json_two_phase_mode()
         resp = None
         if mode != "always":
-            resp = await provider.complete(messages, json_mode=True)
+            resp = await provider.complete(
+                messages,
+                json_mode=True,
+                max_tokens=eff_mt,
+                reasoning_effort=reasoning_effort,
+            )
             rec = await self.ledger.record(
                 spec, role.value, resp, call_type=call_type, section=section
             )
@@ -287,17 +327,17 @@ class RolePool:
             # (survey + live probes: reasoning spiral short-circuits, valid
             # JSON in seconds) before the expensive free-form phase
             emission_effort = str(getattr(self.cfg.llm, "json_phase_reasoning_effort", "low"))
-            saved_spec = provider.spec
-            try:
-                provider.spec = spec.model_copy(update={"reasoning_effort": emission_effort})
-                resp_low = await provider.complete(messages, json_mode=True)
-                rec_low = await self.ledger.record(
-                    spec, role.value, resp_low, call_type=call_type, section=section
-                )
-                if self.harness is not None:
-                    self.harness.note_record(rec_low)
-            finally:
-                provider.spec = saved_spec
+            resp_low = await provider.complete(
+                messages,
+                json_mode=True,
+                max_tokens=eff_mt,
+                reasoning_effort=emission_effort,
+            )
+            rec_low = await self.ledger.record(
+                spec, role.value, resp_low, call_type=call_type, section=section
+            )
+            if self.harness is not None:
+                self.harness.note_record(rec_low)
             if (resp_low.text or "").strip():
                 from open_referee.providers.adapters import extract_json
 
@@ -308,7 +348,16 @@ class RolePool:
         if mode == "always" or (mode == "auto" and empty_content):
             try:
                 out = await self._two_phase_json(
-                    provider, spec, role, system, user, call_type, section=section
+                    provider,
+                    spec,
+                    role,
+                    system,
+                    user,
+                    call_type,
+                    eff_mt=eff_mt,
+                    section=section,
+                    reasoning_effort=reasoning_effort,
+                    cached_context=cached_context,
                 )
                 if isinstance(out, dict):
                     return out
@@ -328,11 +377,10 @@ class RolePool:
             f"required JSON object, no prose, no code fences."
         )
         resp2 = await provider.complete(
-            [
-                ChatMessage(role="system", content=system),
-                ChatMessage(role="user", content=repair_user),
-            ],
+            self._build_messages(system, repair_user, cached_context=cached_context),
             json_mode=True,
+            max_tokens=eff_mt,
+            reasoning_effort=reasoning_effort,
         )
         rec2 = await self.ledger.record(
             spec, role.value, resp2, call_type=call_type, section=section
@@ -463,6 +511,30 @@ class ReviewPipeline:
             await self._emit(Stage.INGEST, StageStatus.RUNNING)
             doc = await asyncio.to_thread(ingest_document, paper_path)
             self._ingested_doc = doc
+            # Optional vision-assisted PDF math transcription for mangled pages
+            pdf_vm_mode = (
+                str(getattr(self.cfg.review, "pdf_vision_math", "auto") or "auto").lower().strip()
+            )
+            if (
+                doc.source_format == "pdf"
+                and ModelRole.VISION in pool.providers
+                and (
+                    pdf_vm_mode == "always"
+                    or (pdf_vm_mode == "auto" and self.requested_depth != "fast")
+                )
+            ):
+                from open_referee.ingestion.pdf_vision import enhance_pdf_math_with_vision
+
+                try:
+                    n_vm = await enhance_pdf_math_with_vision(paper_path, doc, pool)
+                    if n_vm:
+                        await self._emit(
+                            Stage.INGEST,
+                            StageStatus.RUNNING,
+                            f"vision math fallback transcribed equations on {n_vm} PDF page(s)",
+                        )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("vision PDF math fallback failed: %s", e)
             # artifacts: theorem environments + markdown tables (PDF ones come
             # from the reader)
             from open_referee.ingestion import extract_tables, extract_theorems
@@ -1199,6 +1271,28 @@ class ReviewPipeline:
                     kept.append(c)
         return kept
 
+    def full_paper_prefix(self, doc: Document) -> str | None:
+        """Return a byte-identical, cacheable full-manuscript context prefix for
+        focused verification/challenge workers, or None when disabled."""
+        mode = str(getattr(self.cfg.review, "full_paper_context", "auto") or "auto").lower().strip()
+        if mode == "never":
+            return None
+        full_text = doc.full_text()
+        if not full_text:
+            return None
+        if mode == "auto":
+            depth = getattr(self, "requested_depth", None) or self.cfg.review.depth
+            if depth == "fast" or len(full_text) > FULL_PAPER_CONTEXT_MAX_CHARS:
+                return None
+        return (
+            f"## Full manuscript reference (read-only context)\n"
+            f"Title: {doc.title}\n"
+            f"Use this full manuscript ONLY to verify definitions, assumptions, "
+            f"notation, or deferred proofs referenced by your assigned focus item. "
+            f"Do NOT report issues outside your assigned focus item.\n"
+            f"---\n{full_text[:MAX_MANUSCRIPT_CHARS]}\n---"
+        )
+
     def _lenses_for(self, triage: dict) -> list[tuple[str, str]]:
         """Select verifier lenses based on triage: (name, system prompt)."""
         math_density = str(triage.get("mathematical_density", "")).lower()
@@ -1271,9 +1365,7 @@ class ReviewPipeline:
             f.get("check") == "recompute" for f in self.state.checker_findings
         ):
             try:
-                rec = await run_recompute(
-                    self, pool, doc, self.cfg, section_filter=sec_filter
-                )
+                rec = await run_recompute(self, pool, doc, self.cfg, section_filter=sec_filter)
             except Exception as e:  # noqa: BLE001 - checker must never kill a run
                 logger.warning("recompute stage failed: %s", e)
                 rec = []
@@ -1340,8 +1432,23 @@ class ReviewPipeline:
                     section_text=text[:40_000],
                 )
                 try:
+                    from open_referee.pipeline.budget import call_reasoning_effort
+
+                    eff = call_reasoning_effort(
+                        "lens_section",
+                        str(getattr(knobs, "output_budget", "default")),
+                        role_effort=pool.specs[ModelRole.SMALL].reasoning_effort,
+                        section_title=title,
+                        lens=lens_name,
+                    )
                     res = await pool.complete_json(
-                        ModelRole.SMALL, system, user, call_type="lens_section", section=title
+                        ModelRole.SMALL,
+                        system,
+                        user,
+                        call_type="lens_section",
+                        section=title,
+                        reasoning_effort=eff,
+                        cached_context=self.full_paper_prefix(doc),
                     )
                 except LLMError as e:
                     logger.warning("verifier (%s) failed on section %s: %s", lens_name, title, e)
@@ -1447,6 +1554,7 @@ class ReviewPipeline:
                         user,
                         call_type="section_challenger",
                         section=title,
+                        cached_context=self.full_paper_prefix(doc),
                     )
                 except LLMError as e:
                     logger.warning("challenger failed on %s: %s", title, e)
@@ -1759,8 +1867,13 @@ class ReviewPipeline:
         return kept
 
     async def _validate(self, pool, doc, draft: dict) -> dict:
+        from open_referee.pipeline.grounding import ground_critiques
+
         gated = await self._dm_validator_gate(pool, doc, list(draft.get("comments", [])))
         draft = dict(draft, comments=gated)
+        grounding_block = await ground_critiques(
+            gated, self.cfg, references_text=doc.references_text
+        )
         user = (
             prompts.VALIDATOR_USER.format(
                 title=doc.title,
@@ -1768,6 +1881,7 @@ class ReviewPipeline:
                 comments_json=json.dumps(draft.get("comments", []), indent=1)[:60_000],
                 overall=draft.get("overall_feedback", "")[:20_000],
             )
+            + grounding_block
             + getattr(self, "_venue_block", "")
             + getattr(self, "_focus_block", "")
         )
@@ -1810,7 +1924,7 @@ class ReviewPipeline:
             if (
                 not quote
                 or not suggestion
-                or kind not in ("typo", "grammar", "phrasing", "terminology")
+                or kind not in ("typo", "grammar", "phrasing", "terminology", "math_typo")
             ):
                 continue
             block_id, _conf = _resolve_anchor(doc, quote, quote)

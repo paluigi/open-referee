@@ -246,12 +246,28 @@ async def verify_claims(
         )
         sec = str(claim.get("section") or "").strip() or None
         extra = {"section": sec} if (sec and isinstance(pool, RolePool)) else {}
+        from open_referee.pipeline.budget import call_reasoning_effort
+
+        role_spec = getattr(pool, "specs", {}).get(role)
+        eff = call_reasoning_effort(
+            "claim_verify",
+            out_budget,
+            role_effort=getattr(role_spec, "reasoning_effort", None),
+            claim_type=ctype,
+            importance=str(claim.get("importance") or ""),
+            section_title=sec,
+        )
+        cached_ctx = (
+            pipeline.full_paper_prefix(doc) if hasattr(pipeline, "full_paper_prefix") else None
+        )
         res = await pool.complete_json(
             role,
             system,
             user,
             call_type="claim_verify",
             max_tokens=call_max_tokens("claim_verify", out_budget),
+            reasoning_effort=eff,
+            **({"cached_context": cached_ctx} if cached_ctx and isinstance(pool, RolePool) else {}),
             **extra,
         )
         comments = [c for c in res.get("comments", []) if isinstance(c, dict)]
@@ -358,9 +374,15 @@ async def _aggregate_passes(
 
 
 def _definitions_for(doc: Document, claim: dict) -> str:
-    """Definitions pack: match the claim's anchor to a theorem environment
-    when possible; otherwise a light global pack."""
+    """Definitions pack: match the claim's anchor or explicit label to a theorem
+    environment (including any linked deferred appendix proof), and bundle
+    explicitly cross-referenced lemmas/assumptions/definitions."""
+    from open_referee.ingestion.artifacts import resolve_cross_referenced_envs
+
     anchor = (claim.get("anchor") or "").lower()
+    comp_text = json.dumps(claim.get("components", {}))
+    claim_blob = f"{anchor} {comp_text}"
+    matched_env = None
     for env in doc.theorems:
         if (
             env.statement_block_id
@@ -370,8 +392,40 @@ def _definitions_for(doc: Document, claim: dict) -> str:
                 or _norm(anchor)[:80] in _norm(env.statement)
             )
         ):
-            return build_definitions_pack(doc, env)
-    return _light_global_pack(doc)
+            matched_env = env
+            break
+    if matched_env is None:
+        norm_blob = _norm(claim_blob)
+        for env in doc.theorems:
+            if env.label and _norm(env.label) in norm_blob:
+                matched_env = env
+                break
+
+    parts: list[str] = []
+    if matched_env is not None:
+        base_pack = build_definitions_pack(doc, matched_env)
+        if base_pack and base_pack != "(no definitions matched)":
+            parts.append(base_pack)
+        # If the theorem has a linked deferred proof not already in claim components, include it
+        if matched_env.proof and _norm(matched_env.proof)[:60] not in _norm(comp_text):
+            parts.append(
+                f"[Linked proof of {matched_env.label or matched_env.kind}]\n"
+                f"{matched_env.proof[:2500]}"
+            )
+    else:
+        light = _light_global_pack(doc)
+        if light != "(no formal definitions extracted)":
+            parts.append(light)
+
+    xref_block = resolve_cross_referenced_envs(
+        doc,
+        claim_blob,
+        exclude_label=matched_env.label if matched_env is not None else None,
+    )
+    if xref_block:
+        parts.append("## Cross-referenced environments\n" + xref_block)
+
+    return "\n\n".join(parts) if parts else "(no formal definitions extracted)"
 
 
 def _light_global_pack(doc: Document) -> str:
