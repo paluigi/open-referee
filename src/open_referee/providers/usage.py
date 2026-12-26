@@ -24,6 +24,7 @@ class CallRecord(BaseModel):
     output_tokens: int
     estimated_cost_usd: float
     call_type: str = "other"  # pipeline step that issued the call (budget tracking)
+    section: str | None = None  # section title for section-scoped calls; None = global
 
 
 class BudgetExceeded(RuntimeError):
@@ -70,7 +71,12 @@ class UsageLedger:
             raise BudgetExceeded(projected, self.cap_usd)
 
     async def record(
-        self, spec: ModelSpec, role: str, resp: LLMResponse, call_type: str = "other"
+        self,
+        spec: ModelSpec,
+        role: str,
+        resp: LLMResponse,
+        call_type: str = "other",
+        section: str | None = None,
     ) -> CallRecord:
         cost = self.estimate_cost(spec, resp.usage.input_tokens, resp.usage.output_tokens)
         rec = CallRecord(
@@ -81,6 +87,7 @@ class UsageLedger:
             output_tokens=resp.usage.output_tokens,
             estimated_cost_usd=round(cost, 6),
             call_type=call_type,
+            section=(section.strip() if isinstance(section, str) and section.strip() else None),
         )
         async with self._lock:
             self.calls.append(rec)
@@ -103,3 +110,16 @@ class UsageLedger:
             agg["cost_usd"] += c.estimated_cost_usd
             agg["calls"] += 1
         return out
+
+    def by_section(self) -> dict[str, dict[str, float]]:
+        """Aggregate calls and spend by section (None -> 'Global / whole-paper')."""
+        out: dict[str, dict[str, float]] = {}
+        for c in self.calls:
+            key = c.section or "Global / whole-paper"
+            agg = out.setdefault(key, {"calls": 0.0, "cost_usd": 0.0})
+            agg["calls"] += 1
+            agg["cost_usd"] += c.estimated_cost_usd
+        return {
+            k: {"calls": int(v["calls"]), "cost_usd": round(v["cost_usd"], 6)}
+            for k, v in out.items()
+        }

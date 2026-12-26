@@ -64,6 +64,16 @@ def _plan_lines(plan: PlanSummary | None) -> list[str]:
         out.append(f"- adjustment: {adj}")
     if plan.notes:
         out.append(f"- {plan.notes}")
+    if plan.section_costs:
+        out += [
+            "",
+            "### Spend by section",
+            "",
+            "| Section | Est. spend (USD) |",
+            "| --- | ---: |",
+        ]
+        for sec, usd in sorted(plan.section_costs.items(), key=lambda kv: -kv[1]):
+            out.append(f"| {sec} | ${usd:.4f} |")
     out.append("")
     return out
 
@@ -77,7 +87,7 @@ def _attribution_lines() -> list[str]:
     ]
 
 
-_DETERMINISTIC_PROVENANCE = ("deterministic", "recompute")
+_DETERMINISTIC_PROVENANCE = ("deterministic", "recompute", "symbolic-check")
 
 
 def _comment_header(i: int, c) -> str:
@@ -95,6 +105,8 @@ def render_markdown(report: ReviewReport) -> str:
     if report.model_roles:
         roles = ", ".join(f"{role}: `{spec}`" for role, spec in sorted(report.model_roles.items()))
         parts.append(f"_Models — {roles}_")
+    if report.focused_sections:
+        parts.append(f"_Focused review scope — {', '.join(report.focused_sections)}_")
     parts += ["", "## Paper summary", "", report.paper_summary or "_(none)_", ""]
     parts += ["## Overall feedback", "", report.overall_feedback or "_(none)_", ""]
 
@@ -125,7 +137,8 @@ def render_markdown(report: ReviewReport) -> str:
         parts.append(
             "_Produced by code, not language models: cross-reference resolution, "
             "number consistency, table arithmetic, formula recomputation "
-            "(sympy), and reference resolution against Crossref/OpenAlex._"
+            "(sympy), symbolic equation/theorem verification (sympy), and "
+            "reference resolution against Crossref/OpenAlex._"
         )
         parts.append("")
         for i, c in enumerate(det_comments, 1):

@@ -268,3 +268,88 @@ def test_dm_defense_batch_counts_scale_with_comments():
     c_big = h2._call_counts(PlanKnobs(defense_round=True, max_claims=150))
     # _est_comments = min(200, ceil(150*0.5) + 80) = 155 -> ceil(155/40) = 4
     assert c_big["dm_defense"] == 4 == -(-155 // DM_BATCH_COMMENTS)
+
+
+# ----------------------------------------------------------- auditor role --
+
+
+@pytest.mark.asyncio
+async def test_auditor_provenance_tags():
+    pool = StubPool()
+    pool.arbitrate_verdicts = [{"confirmed": True, "message": "Kept.", "severity": 0.7}]
+    out = await _aggregate_passes(
+        StubPipeline(),
+        pool,
+        CLAIM,
+        [
+            [_comment("Reproduced variance mismatch"), _comment("Sign flip in Theorem 3")],
+            [_comment("Reproduced variance mismatch")],
+        ],
+        passes=2,
+        auditor_used=True,
+    )
+    provs = {c["provenance"] for c in out}
+    assert "claim_verify 2-of-2 (auditor)" in provs
+    assert "claim_verify 1-of-2 (auditor) + arbitrated" in provs
+
+
+def test_auditor_pricing_validation_and_blended_unit_cost():
+    from open_referee.pipeline.budget import DocumentStats, PricingError
+    from open_referee.providers.base import ModelSpec
+    from test_budget import make_harness
+
+    stats = DocumentStats(chars=60_000, n_sections=6, n_claims=20, n_references=10)
+    h, _ = make_harness(budget=50.0, stats=stats)
+    aud_spec = ModelSpec(provider_name="openrouter", provider_type="openai_compatible", model="aud")
+    h.specs[ModelRole.AUDITOR] = aud_spec
+    # missing auditor pricing fails require_pricing()
+    with pytest.raises(PricingError, match="auditor=openrouter/aud"):
+        h.require_pricing()
+    # once priced, require_pricing passes and multi-pass claim_verify blends auditor
+    h.ledger.pricing["openrouter/aud"] = {"input_per_mtok": 20.0, "output_per_mtok": 60.0}
+    h.require_pricing()
+    cost_1p = h.unit_cost("claim_verify", knobs=PlanKnobs(verify_passes=1))
+    cost_2p = h.unit_cost("claim_verify", knobs=PlanKnobs(verify_passes=2))
+    cost_3p = h.unit_cost("claim_verify", knobs=PlanKnobs(verify_passes=3))
+    assert cost_2p > cost_1p
+    assert cost_3p > cost_2p
+
+
+def test_settings_form_saves_auditor_and_preserves_decision():
+    from open_referee.config import Config, LLMConfig, ProviderConfig, ProviderType, RoleConfig
+    from open_referee.server.app import _config_from_form
+
+    base = Config(
+        llm=LLMConfig(
+            providers={
+                "openrouter": ProviderConfig(
+                    type=ProviderType.OPENAI_COMPATIBLE,
+                    base_url="https://openrouter.ai/api/v1",
+                    api_key_env="OPENROUTER_API_KEY",
+                ),
+                "dec": ProviderConfig(type=ProviderType.DECISION, base_url="http://localhost:9000"),
+            },
+            roles={
+                ModelRole.STRONG: RoleConfig(provider="openrouter", model="claude"),
+                ModelRole.SMALL: RoleConfig(provider="openrouter", model="haiku"),
+                ModelRole.DECISION: RoleConfig(provider="dec", model="dm-1"),
+            },
+        )
+    )
+    form = {
+        "provider_openrouter_type": "openai_compatible",
+        "provider_openrouter_base_url": "https://openrouter.ai/api/v1",
+        "provider_openrouter_api_key_env": "OPENROUTER_API_KEY",
+        "role_strong_provider": "openrouter",
+        "role_strong_model": "claude",
+        "role_small_provider": "openrouter",
+        "role_small_model": "haiku",
+        "role_auditor_provider": "openrouter",
+        "role_auditor_model": "gpt-5-mini",
+    }
+    updated = _config_from_form(form, base)
+    assert ModelRole.AUDITOR in updated.llm.roles
+    assert updated.llm.roles[ModelRole.AUDITOR].model == "gpt-5-mini"
+    assert ModelRole.DECISION in updated.llm.roles  # preserved!
+    assert updated.llm.roles[ModelRole.DECISION].model == "dm-1"
+

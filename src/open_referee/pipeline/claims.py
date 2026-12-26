@@ -144,6 +144,8 @@ async def _arbitrate(pipeline, pool, claim: dict, candidate: dict) -> dict | Non
     """Strong-model gate for a finding that only one verification pass found."""
     if not pipeline.budget_allows("claim_arbitrate"):
         return None
+    sec = str(claim.get("section") or "").strip() or None
+    extra = {"section": sec} if (sec and isinstance(pool, RolePool)) else {}
     try:
         verdict = await pool.complete_json(
             ModelRole.STRONG,
@@ -157,6 +159,7 @@ async def _arbitrate(pipeline, pool, claim: dict, candidate: dict) -> dict | Non
                 quote=str(candidate.get("quote", ""))[:400],
             ),
             call_type="claim_arbitrate",
+            **extra,
         )
     except Exception as e:
         logger.warning("arbitration for claim %s failed: %s", claim.get("id"), e)
@@ -214,6 +217,14 @@ async def verify_claims(
         system = prompts_claims.claim_verify_system(ctype)
         components = json.dumps(claim.get("components", {}), indent=1)[:12_000]
         defs = _definitions_for(doc, claim)
+        math_records = (
+            (pipeline.state.artifacts.get("math_checks") or [])
+            if getattr(pipeline, "state", None) is not None
+            else []
+        )
+        from open_referee.pipeline.math_check import format_math_evidence_for_claim
+
+        math_notes = format_math_evidence_for_claim(claim, math_records)
         pass_tag = (
             f"\n\n[Independent verification pass {pass_idx + 1} of {passes}. "
             "Re-derive everything from the definitions; do not assume earlier "
@@ -230,14 +241,18 @@ async def verify_claims(
                 components=components,
                 definitions=defs[:6000],
             )
+            + math_notes
             + pass_tag
         )
+        sec = str(claim.get("section") or "").strip() or None
+        extra = {"section": sec} if (sec and isinstance(pool, RolePool)) else {}
         res = await pool.complete_json(
             role,
             system,
             user,
             call_type="claim_verify",
             max_tokens=call_max_tokens("claim_verify", out_budget),
+            **extra,
         )
         comments = [c for c in res.get("comments", []) if isinstance(c, dict)]
         for c in comments:
@@ -261,7 +276,14 @@ async def verify_claims(
             if passes == 1:
                 comments = pass_results[0]
             else:
-                comments = await _aggregate_passes(pipeline, pool, claim, pass_results, passes)
+                comments = await _aggregate_passes(
+                    pipeline,
+                    pool,
+                    claim,
+                    pass_results,
+                    passes,
+                    auditor_used=auditor_available,
+                )
             # observed yield feeds the replanning committee
             h = getattr(pool, "harness", None)
             if h is not None and comments:
@@ -273,10 +295,11 @@ async def verify_claims(
                     )
                 except (TypeError, ValueError):
                     pass
+            aud_note = ", cross-model auditor" if (auditor_available and passes >= 2) else ""
             await pipeline._emit(
                 Stage.VERIFY,
                 StageStatus.RUNNING,
-                f"claim {claim.get('id')} verified ({passes} pass)",
+                f"claim {claim.get('id')} verified ({passes} pass{aud_note})",
             )
             return comments
 
@@ -294,7 +317,13 @@ async def verify_claims(
 
 
 async def _aggregate_passes(
-    pipeline, pool, claim: dict, pass_results: list[list[dict]], passes: int
+    pipeline,
+    pool,
+    claim: dict,
+    pass_results: list[list[dict]],
+    passes: int,
+    *,
+    auditor_used: bool = False,
 ) -> list[dict]:
     """Reproduction voting across independent passes.
 
@@ -313,16 +342,17 @@ async def _aggregate_passes(
             if not placed:
                 clusters.append({"comments": [c], "passes": {pi}})
     confirmed: list[dict] = []
+    aud_tag = " (auditor)" if auditor_used else ""
     for cl in clusters:
         best = max(cl["comments"], key=lambda c: float(c.get("score", 0) or 0))
         if len(cl["passes"]) >= 2:
             out = dict(best)
-            out["provenance"] = f"claim_verify {len(cl['passes'])}-of-{passes}"
+            out["provenance"] = f"claim_verify {len(cl['passes'])}-of-{passes}{aud_tag}"
             confirmed.append(out)
         else:
             kept = await _arbitrate(pipeline, pool, claim, best)
             if kept is not None:
-                kept["provenance"] = f"claim_verify 1-of-{passes} + arbitrated"
+                kept["provenance"] = f"claim_verify 1-of-{passes}{aud_tag} + arbitrated"
                 confirmed.append(kept)
     return confirmed
 
@@ -379,7 +409,9 @@ def find_mentions(doc: Document, kind: str, artifact_id: str) -> list[str]:
     return out[:12]
 
 
-async def verify_artifacts(pipeline, pool: RolePool, doc: Document, cfg: Config) -> list[dict]:
+async def verify_artifacts(
+    pipeline, pool: RolePool, doc: Document, cfg: Config, *, section_filter=None
+) -> list[dict]:
     """Vision verification of ALL figures and tables against the prose."""
     out: list[dict] = []
     knobs = pipeline.plan_knobs()
@@ -430,7 +462,10 @@ async def verify_artifacts(pipeline, pool: RolePool, doc: Document, cfg: Config)
             try:
                 await pool.ledger.check_budget(spec, 4000, 2000)
                 resp = await vision.complete(messages, json_mode=True)
-                rec = await pool.ledger.record(spec, "vision", resp, call_type="artifact_verify")
+                art_sec = _section_for_page(doc, page)
+                rec = await pool.ledger.record(
+                    spec, "vision", resp, call_type="artifact_verify", section=art_sec
+                )
                 if pool.harness is not None:
                     pool.harness.note_record(rec)
                 from open_referee.providers.adapters import extract_json
@@ -447,12 +482,24 @@ async def verify_artifacts(pipeline, pool: RolePool, doc: Document, cfg: Config)
                 logger.warning("%s %s verification failed: %s", kind, artifact_id, e)
                 return []
 
+    def _artifact_allowed(caption_block_id: str | None, page: int | None) -> bool:
+        if section_filter is None:
+            return True
+        if caption_block_id:
+            for b in doc.blocks:
+                if b.id == caption_block_id:
+                    return section_filter(b.section_path[0] if b.section_path else "")
+        sec = _section_for_page(doc, page)
+        return section_filter(sec) if sec else True
+
     tasks = []
     for fig in doc.figures[: knobs.max_artifacts]:
-        if fig.image_data_url:
+        if fig.image_data_url and _artifact_allowed(fig.caption_block_id, fig.page):
             tasks.append(check("figure", fig.id, fig.image_data_url, None, fig.page))
     for tbl in doc.tables[: knobs.max_artifacts]:
-        if tbl.image_data_url or tbl.markdown:
+        if (tbl.image_data_url or tbl.markdown) and _artifact_allowed(
+            tbl.caption_block_id, tbl.page
+        ):
             tasks.append(check("table", tbl.id, tbl.image_data_url, tbl.markdown, tbl.page))
     for r in await asyncio.gather(*tasks):
         out.extend(r)
@@ -466,6 +513,15 @@ def _near_page_blocks(doc: Document, page: int | None, window: int = 6) -> list[
     if same:
         return same[:window]
     return []
+
+
+def _section_for_page(doc: Document, page: int | None) -> str | None:
+    if page is None:
+        return None
+    for b in doc.blocks:
+        if b.page == page and b.section_path:
+            return b.section_path[0]
+    return None
 
 
 # ------------------------------------------------------- defense-adjudication --

@@ -177,6 +177,7 @@ class DepthPreset(BaseModel):
     defense_round: bool = True
     max_artifacts: int = 12
     recompute: bool = True
+    math_check: bool = True
     verify_passes: int = 2
     claim_routing: str = "strong"
     output_budget: str = "default"
@@ -203,6 +204,7 @@ class ReviewConfig(BaseModel):
                 defense_round=False,
                 max_artifacts=6,
                 recompute=False,
+                math_check=False,
                 verify_passes=1,
                 claim_routing="base",
                 output_budget="low",
@@ -215,6 +217,7 @@ class ReviewConfig(BaseModel):
                 defense_round=True,
                 max_artifacts=50,
                 recompute=True,
+                math_check=True,
                 verify_passes=3,
                 claim_routing="all_strong",
                 output_budget="high",

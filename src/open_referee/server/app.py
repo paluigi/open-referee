@@ -94,6 +94,7 @@ def create_app() -> FastAPI:
         depth: str | None = Form(default=None),
         budget: float | None = Form(default=None),
         journal_profile: str | None = Form(default=None),
+        focused_sections: list[str] = Form(default=[]),
         cfg: Config = Depends(get_cfg),
     ):
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -108,12 +109,14 @@ def create_app() -> FastAPI:
                 lit_paths.append(p)
         if depth not in (None, "", "default", "auto", "fast", "standard", "deep"):
             raise HTTPException(422, f"unknown depth '{depth}'")
+        cleaned_focus = [s.strip() for s in focused_sections if s and s.strip()]
         pipeline = ReviewPipeline(
             cfg,
             run_id=run_id,
             budget_usd=budget,
             journal_profile=journal_profile,
             depth=depth or None,
+            focused_sections=cleaned_focus or None,
         )
         application.state.pipelines[run_id] = pipeline
 
@@ -131,7 +134,11 @@ def create_app() -> FastAPI:
         return {"run_id": run_id}
 
     @application.post("/api/estimate")
-    async def estimate(paper: UploadFile = File(...), cfg: Config = Depends(get_cfg)):
+    async def estimate(
+        paper: UploadFile = File(...),
+        focused_sections: list[str] = Form(default=[]),
+        cfg: Config = Depends(get_cfg),
+    ):
         """Mechanical preset estimates for THIS paper: ingest (free) + cost
         model only — no model is queried. Requires llm.pricing for the
         configured roles."""
@@ -148,16 +155,12 @@ def create_app() -> FastAPI:
         try:
             doc = await _a.to_thread(ingest_document, tmp)
             roles = {ModelRole.STRONG, ModelRole.SMALL}
-            try:
-                cfg.llm.role(ModelRole.VISION)
-                roles.add(ModelRole.VISION)
-            except KeyError:
-                pass
-            try:
-                cfg.llm.role(ModelRole.DECISION)
-                roles.add(ModelRole.DECISION)
-            except KeyError:
-                pass
+            for extra in (ModelRole.VISION, ModelRole.DECISION, ModelRole.AUDITOR):
+                try:
+                    cfg.llm.role(extra)
+                    roles.add(extra)
+                except KeyError:
+                    pass
             pool = RolePool.build(cfg, roles, cap_usd=cfg.review.max_cost_usd)
             try:
                 harness = BudgetHarness(
@@ -167,13 +170,23 @@ def create_app() -> FastAPI:
                     budget_usd=cfg.review.max_cost_usd,
                     auto=True,
                 )
-                harness.stats = DocumentStats.from_doc(doc)
+                cleaned_focus = [s.strip() for s in focused_sections if s and s.strip()]
+                harness.stats = DocumentStats.from_doc(
+                    doc, focused_sections=cleaned_focus or None
+                )
                 harness.require_pricing()
                 est = harness.preset_estimates()
+                from open_referee.pipeline.budget import PRESET_KNOBS
+
+                sec_breakdown = harness.estimate_by_section(
+                    PRESET_KNOBS["standard"], doc, focused_sections=cleaned_focus or None
+                )
                 return {
                     "ok": True,
                     "paper": {"title": doc.title, "chars": len(doc.full_text())},
                     "estimates_usd": est,
+                    "sections": sec_breakdown["sections"],
+                    "global_est_usd": sec_breakdown["global_est_usd"],
                     "models": {
                         r.value: f"{p_.provider_name}/{p_.model}" for r, p_ in pool.specs.items()
                     },
@@ -240,7 +253,11 @@ def create_app() -> FastAPI:
         if state.status not in ("incomplete", "failed"):
             raise HTTPException(409, f"run is {state.status}; only incomplete runs resume")
         pipeline = ReviewPipeline(
-            cfg, run_id=run_id, budget_usd=budget, depth=state.requested_depth or "auto"
+            cfg,
+            run_id=run_id,
+            budget_usd=budget,
+            depth=state.requested_depth or "auto",
+            focused_sections=state.focused_sections or None,
         )
         application.state.pipelines[run_id] = pipeline
         task = asyncio.create_task(
@@ -324,6 +341,38 @@ def create_app() -> FastAPI:
                     break
 
         return StreamingResponse(gen(), media_type="text/event-stream")
+
+    @application.get("/api/reviews/{run_id}/budget")
+    async def run_budget(run_id: str):
+        """Live or persisted budget breakdown (including per-section spend)."""
+        pipeline = application.state.pipelines.get(run_id)
+        if pipeline is not None and getattr(pipeline, "_pool", None) is not None:
+            h = pipeline._pool.harness
+            if h is not None:
+                return JSONResponse(h.status())
+        try:
+            state = RunState.load(run_id)
+        except FileNotFoundError:
+            raise HTTPException(404, "run not found") from None
+        from open_referee.providers.usage import CallRecord, UsageLedger
+
+        ledger = UsageLedger(cap_usd=state.budget_usd or 0.0)
+        ledger.calls = [CallRecord.model_validate(c) for c in state.ledger_calls]
+        by_section = {
+            sec: {"calls": info["calls"], "cost_usd": round(info["cost_usd"], 4)}
+            for sec, info in ledger.by_section().items()
+        }
+        plan = state.plan or {}
+        return JSONResponse(
+            {
+                "run_id": run_id,
+                "status": state.status,
+                "budget_usd": state.budget_usd,
+                "target_usd": plan.get("target_usd"),
+                "actual_usd": round(ledger.total_cost(), 4),
+                "by_section": by_section,
+            }
+        )
 
     @application.get("/api/reviews/{run_id}/report")
     async def report_json(run_id: str):
@@ -452,11 +501,14 @@ def _config_from_form(form, base: Config) -> Config:
             base_url=s(f"provider_{name}_base_url"),
             api_key_env=s(f"provider_{name}_api_key_env"),
         )
-    roles: dict[ModelRole, RoleConfig] = {}
-    for role in ("strong", "small", "vision"):
+    # preserve non-form roles (e.g. decision) across Settings saves
+    roles: dict[ModelRole, RoleConfig] = dict(base.llm.roles)
+    for role in ("strong", "small", "vision", "auditor"):
         prov, model = s(f"role_{role}_provider"), s(f"role_{role}_model")
         if prov and model:
             roles[ModelRole(role)] = RoleConfig(provider=prov, model=model)
+        else:
+            roles.pop(ModelRole(role), None)
     base.llm = LLMConfig(
         providers=providers,
         roles=roles,

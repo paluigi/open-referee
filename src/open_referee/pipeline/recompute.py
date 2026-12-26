@@ -28,9 +28,11 @@ ABS_TOLERANCE = 1e-9
 _DECIMAL_RE = re.compile(r"\d+\.\d+")
 
 
-async def run_recompute(pipeline, pool: RolePool, doc: Document, cfg: Config) -> list[CheckFinding]:
+async def run_recompute(
+    pipeline, pool: RolePool, doc: Document, cfg: Config, *, section_filter=None
+) -> list[CheckFinding]:
     """Extract -> evaluate -> verify; returns confirmed findings only."""
-    excerpt = _excerpt(doc)
+    excerpt = _excerpt(doc, section_filter=section_filter)
     if not excerpt:
         return []
     if not pipeline.budget_allows("recompute_extract"):
@@ -120,6 +122,7 @@ async def _verify_mismatch(
             ),
             call_type="recompute_verify",
             max_tokens=call_max_tokens("recompute_verify", out_level),
+            section=str(q.get("section", ""))[:120] or None,
         )
     except Exception as e:
         logger.warning("recompute verification failed: %s", e)
@@ -153,7 +156,7 @@ async def _verify_mismatch(
     )
 
 
-def _excerpt(doc: Document) -> str:
+def _excerpt(doc: Document, *, section_filter=None) -> str:
     """Equations, numeric prose paragraphs, tables, and decimal captions,
     bounded.
 
@@ -163,21 +166,36 @@ def _excerpt(doc: Document) -> str:
     prose-embedded formulas from recomputation.
     """
     parts: list[str] = []
+
+    def _allowed(b) -> bool:
+        if section_filter is None:
+            return True
+        sec = b.section_path[0] if b.section_path else ""
+        return section_filter(sec)
+
     for b in doc.blocks:
-        if b.type.value == "equation":
+        if b.type.value == "equation" and _allowed(b):
             parts.append(b.text)
     parts += [
         b.text
         for b in doc.blocks
-        if b.type.value in ("paragraph", "abstract") and len(_DECIMAL_RE.findall(b.text)) >= 3
+        if b.type.value in ("paragraph", "abstract")
+        and _allowed(b)
+        and len(_DECIMAL_RE.findall(b.text)) >= 3
     ][:20]
     for b in doc.blocks:
+        if not _allowed(b):
+            continue
         if b.type.value == "table" and len(b.text) < 3000:
             parts.append(b.text)
         elif b.type.value == "caption" and _DECIMAL_RE.search(b.text):
             parts.append(b.text)
     for t in doc.tables:
         if t.markdown:
+            if section_filter is not None and t.caption_block_id:
+                cap_b = next((b for b in doc.blocks if b.id == t.caption_block_id), None)
+                if cap_b is not None and not _allowed(cap_b):
+                    continue
             parts.append(f"[table {t.id}] {t.markdown[:2000]}")
     excerpt = "\n\n".join(p for p in parts if p)[:MAX_EXCERPT_CHARS]
     return excerpt

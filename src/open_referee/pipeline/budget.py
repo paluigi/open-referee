@@ -18,6 +18,7 @@ out of the same budget.
 from __future__ import annotations
 
 import math
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -85,6 +86,35 @@ class BudgetInfeasible(RuntimeError):
 # --------------------------------------------------------------------- models --
 
 
+def section_matches(section_title: str, focused: list[str] | None) -> bool:
+    """Boundary-safe match between a section title and user-selected focus items.
+
+    Matches exact normalized title, a numeric section prefix ('3' matches
+    '3 Methods' and '3.1 Data', never '30 Appendix'; '3.1' never matches '3'),
+    or title match ignoring leading section numbering ('Methods' ~ '3. Methods').
+    """
+    if not focused:
+        return True
+    norm_sec = re.sub(r"\s+", " ", (section_title or "").strip()).lower()
+    if not norm_sec:
+        return False
+    stripped_sec = re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", norm_sec)
+    for raw_f in focused:
+        f = re.sub(r"\s+", " ", (raw_f or "").strip()).lower()
+        if not f:
+            continue
+        if norm_sec == f:
+            return True
+        if re.fullmatch(r"\d+(?:\.\d+)*", f):
+            if re.match(rf"^{re.escape(f)}(?:\.|\s|:|$)", norm_sec):
+                return True
+        else:
+            stripped_f = re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", f)
+            if stripped_f and stripped_sec == stripped_f:
+                return True
+    return False
+
+
 class DocumentStats(BaseModel):
     """Free (no-LLM) statistics driving all cost estimates."""
 
@@ -98,21 +128,49 @@ class DocumentStats(BaseModel):
     n_lenses: int = 3  # exact count known after TRIAGE
 
     @classmethod
-    def from_doc(cls, doc: Document) -> DocumentStats:
+    def from_doc(cls, doc: Document, focused_sections: list[str] | None = None) -> DocumentStats:
+        focused = [s.strip() for s in (focused_sections or []) if s and s.strip()]
         n_sections = 0
+        focused_chars = 0
+        total_sec_chars = 0
         if doc.sections:
             for s in doc.sections:
                 text = "\n\n".join(b.text for b in doc.blocks[s.start_block : s.end_block])
                 if len(text) > 400:
-                    n_sections += 1
+                    total_sec_chars += len(text)
+                    if not focused or section_matches(s.title, focused):
+                        n_sections += 1
+                        focused_chars += len(text)
+        # fall back to full doc if focus matched nothing
+        active_focus = bool(focused and n_sections > 0)
+        full_chars = len(doc.full_text())
+        chars = focused_chars if active_focus else full_chars
+        ratio = (focused_chars / max(1, total_sec_chars)) if active_focus else 1.0
+        n_figs = (
+            max(0, round(len(doc.figures) * ratio)) if active_focus else len(doc.figures)
+        )
+        n_tabs = (
+            max(0, round(len(doc.tables) * ratio)) if active_focus else len(doc.tables)
+        )
+        if active_focus:
+            block_sec = {
+                b.id: (b.section_path[0] if b.section_path else "") for b in doc.blocks
+            }
+            n_thms = sum(
+                1
+                for th in doc.theorems
+                if section_matches(block_sec.get(th.statement_block_id or "", ""), focused)
+            )
+        else:
+            n_thms = len(doc.theorems)
         refs = doc.references_text or ""
         return cls(
-            chars=len(doc.full_text()),
+            chars=max(1, chars),
             n_sections=max(1, n_sections),
-            n_figures=len(doc.figures),
-            n_tables=len(doc.tables),
+            n_figures=n_figs,
+            n_tables=n_tabs,
             n_references=refs.count("\n") + (1 if refs.strip() else 0),
-            n_theorems=len(doc.theorems),
+            n_theorems=n_thms,
         )
 
     @property
@@ -131,6 +189,7 @@ class PlanKnobs(BaseModel):
     defense_round: bool = True
     max_artifacts: int = 12
     recompute: bool = True  # hybrid formula recomputation (extract->sympy->verify)
+    math_check: bool = True  # symbolic equation/theorem verification (sympy)
     verify_passes: int = 1  # independent verification passes per claim
     claim_routing: str = "base"  # base | strong (numerical->strong) | all_strong
     output_budget: str = "default"  # low | default | high per-call-type budgets
@@ -147,6 +206,7 @@ class PlanKnobs(BaseModel):
             defense_round=preset.defense_round,
             max_artifacts=preset.max_artifacts,
             recompute=getattr(preset, "recompute", True),
+            math_check=getattr(preset, "math_check", True),
             verify_passes=getattr(preset, "verify_passes", 1),
             claim_routing=getattr(preset, "claim_routing", "base"),
             output_budget=getattr(preset, "output_budget", "default"),
@@ -166,6 +226,8 @@ OUTPUT_BUDGETS: dict[str, dict[str, int]] = {
         "claim_arbitrate": 2048,
         "recompute_extract": 4096,
         "recompute_verify": 2048,
+        "math_check_extract": 4096,
+        "math_check_verify": 2048,
         "whole_paper_verify": 8192,
         "whole_paper_challenge": 8192,
         "meta": 4096,
@@ -179,6 +241,8 @@ OUTPUT_BUDGETS: dict[str, dict[str, int]] = {
         "claim_arbitrate": 3072,
         "recompute_extract": 4096,
         "recompute_verify": 2048,
+        "math_check_extract": 4096,
+        "math_check_verify": 2048,
         "whole_paper_verify": 12288,
         "whole_paper_challenge": 12288,
         "section_challenger": 4096,
@@ -193,6 +257,8 @@ OUTPUT_BUDGETS: dict[str, dict[str, int]] = {
         "claim_arbitrate": 4096,
         "recompute_extract": 6144,
         "recompute_verify": 3072,
+        "math_check_extract": 6144,
+        "math_check_verify": 3072,
         "whole_paper_verify": 16384,
         "whole_paper_challenge": 16384,
         "section_challenger": 6144,
@@ -333,7 +399,13 @@ class BudgetHarness:
         downstream would silently be zero.
         """
         missing: list[str] = []
-        for role in (ModelRole.STRONG, ModelRole.SMALL, ModelRole.VISION, ModelRole.DECISION):
+        for role in (
+            ModelRole.STRONG,
+            ModelRole.SMALL,
+            ModelRole.VISION,
+            ModelRole.DECISION,
+            ModelRole.AUDITOR,
+        ):
             if role not in self.specs:
                 continue
             spec = self.specs[role]
@@ -404,6 +476,10 @@ class BudgetHarness:
                 return ("small", 12_000, 2500)
             case "recompute_verify":
                 return ("strong", 3500, 1200)
+            case "math_check_extract":
+                return ("small", 14_000, 3000)
+            case "math_check_verify":
+                return ("strong", 4000, 1500)
             case "claim_arbitrate":
                 return ("strong", 8000, 1500)
             case "synthesis":
@@ -418,7 +494,7 @@ class BudgetHarness:
                 return ("decision", DM_BATCH_COMMENTS * 1300 // CHARS_PER_TOKEN, 1)
         return ("small", 4000, 1500)
 
-    def unit_cost(self, ct: str) -> float:
+    def unit_cost(self, ct: str, knobs: PlanKnobs | None = None) -> float:
         """Estimated USD for one more call of this type; empirical once we
         have enough actuals (self-correcting estimates)."""
         role, est_in, est_out = self._base_unit(ct)
@@ -426,10 +502,16 @@ class BudgetHarness:
             in_tok, out_tok = int(self._emp_in[ct]), int(self._emp_out[ct])
         else:
             in_tok, out_tok = est_in, est_out
-        if "+" in role:  # claim_verify blends strong/small
+        if "+" in role:  # claim_verify blends strong/small (+ auditor on passes 2+)
             strong = self._cost(ModelRole.STRONG, in_tok, out_tok)
             small = self._cost(ModelRole.SMALL, in_tok, out_tok)
-            return CLAIM_VERIFY_STRONG_SHARE * strong + (1 - CLAIM_VERIFY_STRONG_SHARE) * small
+            pass0 = CLAIM_VERIFY_STRONG_SHARE * strong + (1 - CLAIM_VERIFY_STRONG_SHARE) * small
+            eff_knobs = knobs or (self.plan.knobs if self.plan is not None else None)
+            passes = max(1, int(getattr(eff_knobs, "verify_passes", 1))) if eff_knobs else 1
+            if passes >= 2 and ModelRole.AUDITOR in self.specs:
+                auditor = self._cost(ModelRole.AUDITOR, in_tok, out_tok)
+                return (pass0 + (passes - 1) * auditor) / passes
+            return pass0
         return self._cost(ModelRole(role), in_tok, out_tok)
 
     # -------------------------------------------------------------- counts --
@@ -476,6 +558,8 @@ class BudgetHarness:
             "bibliography": 1 if self.stats.n_references else 0,
             "recompute_extract": 1 if knobs.recompute else 0,
             "recompute_verify": 3 if knobs.recompute else 0,
+            "math_check_extract": 1 if knobs.math_check else 0,
+            "math_check_verify": (2 if (knobs.math_check and self.stats.n_theorems > 0) else 0),
             "meta": 1,
             "synthesis": 1 if knobs.synthesis else 0,
             "copyedit": 1 if knobs.copyedit else 0,
@@ -490,7 +574,7 @@ class BudgetHarness:
         stages: dict[str, StageEstimate] = {}
         for ct, n in self._call_counts(knobs).items():
             role, est_in, est_out = self._base_unit(ct)
-            cost = round(n * self.unit_cost(ct), 6)
+            cost = round(n * self.unit_cost(ct, knobs=knobs), 6)
             est = StageEstimate(
                 call_type=ct,
                 role=role,
@@ -512,6 +596,7 @@ class BudgetHarness:
             defense_round=False,
             max_artifacts=0,
             recompute=False,
+            math_check=False,
             synthesis=False,  # starved runs keep the meta merger's own overall
             copyedit=False,
         )
@@ -688,6 +773,13 @@ class BudgetHarness:
 
     def status(self) -> dict:
         plan = self.plan
+        actual_by_ct: dict[str, float] = {}
+        control_actual = 0.0
+        for rec in self.ledger.calls:
+            ct = rec.call_type or "other"
+            actual_by_ct[ct] = actual_by_ct.get(ct, 0.0) + rec.estimated_cost_usd
+            if ct in CONTROL_TYPES:
+                control_actual += rec.estimated_cost_usd
         by_ct: dict[str, dict] = {}
         if plan is not None:
             for ct, est in plan.all_estimates().items():
@@ -696,12 +788,13 @@ class BudgetHarness:
                     "planned_calls": est.calls,
                     "done_calls": self.done.get(ct, 0),
                     "planned_usd": est.est_cost_usd,
+                    "actual_usd": round(actual_by_ct.get(ct, 0.0), 4),
                 }
         actual = self.actual_cost()
-        control_actual = 0.0
-        for rec in self.ledger.calls:
-            if (rec.call_type or "other") in CONTROL_TYPES:
-                control_actual += rec.estimated_cost_usd
+        by_section = {
+            sec: {"calls": info["calls"], "cost_usd": round(info["cost_usd"], 4)}
+            for sec, info in self.ledger.by_section().items()
+        }
         return {
             "budget_usd": round(self.budget_usd, 4),
             "target_usd": round(plan.target_usd, 4) if plan else None,
@@ -712,6 +805,60 @@ class BudgetHarness:
             "planner_calls_used": plan.planner_calls_used if plan else 0,
             "planner_calls_max": plan.planner_calls_max if plan else 0,
             "by_call_type": by_ct,
+            "by_section": by_section,
+        }
+
+    def estimate_by_section(
+        self, knobs: PlanKnobs, doc: Document, focused_sections: list[str] | None = None
+    ) -> dict:
+        """Pre-run mechanical cost breakdown by section + global overhead."""
+        control, stages = self._estimates_for(knobs)
+        all_est = {**control, **stages}
+        per_sec_types = {"lens_section", "section_challenger"}
+        prop_types = {"claim_verify", "claim_arbitrate", "artifact_verify"}
+        per_sec_pool = sum(
+            all_est[ct].est_cost_usd for ct in per_sec_types if ct in all_est
+        )
+        prop_pool = sum(all_est[ct].est_cost_usd for ct in prop_types if ct in all_est)
+        total = sum(e.est_cost_usd for e in all_est.values())
+        global_est = max(0.0, total - per_sec_pool - prop_pool)
+
+        sec_rows: list[dict] = []
+        if doc.sections:
+            for s in doc.sections:
+                text = "\n\n".join(b.text for b in doc.blocks[s.start_block : s.end_block])
+                if len(text) > 400:
+                    sec_rows.append(
+                        {
+                            "title": s.title,
+                            "path": list(s.path),
+                            "chars": len(text),
+                            "selected": section_matches(s.title, focused_sections),
+                        }
+                    )
+        if not sec_rows:
+            sec_rows.append(
+                {
+                    "title": "Full manuscript",
+                    "path": [],
+                    "chars": len(doc.full_text()),
+                    "selected": True,
+                }
+            )
+
+        selected_rows = [r for r in sec_rows if r["selected"]] or sec_rows
+        n_sel = len(selected_rows)
+        sel_chars = max(1, sum(r["chars"] for r in selected_rows))
+        for r in sec_rows:
+            if r in selected_rows:
+                share = r["chars"] / sel_chars
+                r["est_cost_usd"] = round(per_sec_pool / n_sel + prop_pool * share, 4)
+            else:
+                r["est_cost_usd"] = 0.0
+        return {
+            "sections": sec_rows,
+            "global_est_usd": round(global_est, 4),
+            "total_est_usd": round(total, 4),
         }
 
     # ---------------------------------------------------------- steering --
@@ -1214,6 +1361,7 @@ PRESET_KNOBS: dict[str, PlanKnobs] = {
         defense_round=False,
         max_artifacts=6,
         recompute=False,
+        math_check=False,
         verify_passes=1,
         claim_routing="base",
         output_budget="low",
